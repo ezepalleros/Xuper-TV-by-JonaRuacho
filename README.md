@@ -23,9 +23,7 @@ Junto a `xuperswitch.nro`, coloca estos archivos en tu microSD:
 | --- | --- |
 | `proton.conf` | **Obligatorio.** Perfil WireGuard que el usuario genera en su cuenta de Proton VPN. Usa un `Endpoint` IPv4 numérico, un DNS IPv4 y `AllowedIPs = 0.0.0.0/0`. |
 | `tmdb.token` | **Opcional.** Credencial personal (*API Read Access Token*) de TMDB para buscar portadas adicionales. Cinemeta y Metahub aportan portadas sin cuenta. |
-| `tmdb-logo.png` | **Opcional** (incluido en el paquete). Cópialo junto al NRO si activas TMDB. |
-
-> `service.example.json` solo muestra los campos de referencia con valores ficticios.
+|
 
 ### Cómo debe quedar la carpeta en la microSD
 
