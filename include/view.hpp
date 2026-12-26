@@ -29,6 +29,7 @@ public:
 private:
     TTF_Font *small=nullptr,*large=nullptr,*heading=nullptr;
     std::unique_ptr<Artwork> images;
+    std::vector<std::string> visible_vod;
     SDL_Rect tabs[tab_count]{};
     std::vector<std::pair<SDL_Rect,int>> hits;
     void text(int x,int y,const std::string& message,SDL_Color color,int width=1160,TTF_Font* type=nullptr,int max_height=0);
@@ -42,6 +43,6 @@ private:
     void draw_home(const Catalog& c,size_t selected);
     void draw_grid(const Catalog& c,size_t selected,bool full_memory);
     void draw_wide_card(const Entry& e,SDL_Rect r,bool chosen);
-    bool image(const std::string& url,const std::string& key,SDL_Rect bounds,bool cover=false);
+    bool image(const std::string& url,const std::string& key,SDL_Rect bounds,bool cover=false,const Entry* title=nullptr,bool fast=false);
 };
 }

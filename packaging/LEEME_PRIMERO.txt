@@ -4,14 +4,21 @@ XuperTV NX 0.14.3 - Instalacion para Nintendo Switch
 2. Abre hbmenu con memoria completa: manten R al iniciar un juego.
 3. Abre XuperSwitch. El catalogo se carga automaticamente.
 
-En una instalacion nueva, el primer arranque crea service.json con una identidad
-aleatoria propia. Debes tener conexion a Internet y permisos del servicio.
-La app conserva las respuestas de autorizacion; no incluye suscripcion ni
-garantiza que el servicio acepte todas las regiones o instalaciones.
+
+SERVICIO: coloca tu service.json autorizado junto al NRO. Si tienes una
+plantilla autorizada para una instalacion nueva, guardala como
+service.template.json junto al NRO. La app generara la identidad local.
 
 ACTUALIZAR: reemplaza los archivos incluidos en este ZIP. No borres service.json,
 device_state.json, playback_state.json, library_state.json ni sus copias .bak.
 El paquete no contiene esos archivos personales y no los sobrescribe.
+
+VPN OBLIGATORIA: copia tu perfil WireGuard como proton.conf junto al NRO.
+
+CARATULAS: Cinemeta y Metahub aportan miniaturas sin cuenta.
+TMDB es opcional. Guarda tu API Read Access Token como texto en el archivo
+tmdb.token, junto al NRO. Copia tambien tmdb-logo.png del ZIP y reinicia la app.
+TMDB se usa como respaldo para caratulas de peliculas y series.
 
 Favoritos: selecciona un canal y presiona el stick derecho (R3), o toca Favorito.
 X busca canales/peliculas/series. Y Inicio. B volver. A abrir. L/R pagina.

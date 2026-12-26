@@ -15,6 +15,8 @@ def main(binary,font):
         def do_GET(self):
             calls[self.path]+=1
             assert all(self.headers.get(k) is None for k in ['apk','App','Ranger-Id','Content-Auth','Content-License','Authorization'])
+            if self.path=='/logo.png' and calls[self.path]==1:
+                self.send_response(503);self.end_headers();return
             self.send_response(200 if self.path in images else 404);self.end_headers();self.wfile.write(images.get(self.path,b''))
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     with tempfile.TemporaryDirectory() as tmp:
@@ -22,7 +24,9 @@ def main(binary,font):
         try:
             for run in range(2):
                 subprocess.run([str(Path(binary).resolve()),f'http://127.0.0.1:{server.server_port}'],cwd=folder,env=env,check=True,timeout=30)
-                if run==0:counts=calls.copy()
+                if run==0:
+                    counts=calls.copy()
+                    assert counts['/logo.png']==2,'temporary cover failure should retry once'
                 else:assert counts==calls,'second launch should use SD artwork cache'
             out=Path('work/ui014');out.mkdir(parents=True,exist_ok=True)
             for name in ['home','channels','movies','detail','splash']:Image.open(folder/(name+'.bmp')).save(out/(name+'.png'))

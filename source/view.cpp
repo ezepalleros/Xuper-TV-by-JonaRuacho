@@ -92,7 +92,15 @@ void View::top_bar(){
 }
 void View::footer(const std::string& status,const std::string& hints){
     rect({0,646,1280,1},line);
-    text(34,654,status,muted,1212,small,26);
+    const bool credit=images&&images->tmdb_enabled();
+    text(34,654,status,muted,credit?815:1212,small,26);
+    if(credit){
+        if(auto* logo=images->tmdb_logo()){
+            const SDL_Rect area{858,649,45,32};SDL_RenderCopy(renderer,logo,nullptr,&area);
+        }
+        text(913,647,"Creditos: This product uses the TMDB API",muted,340,small,19);
+        text(913,665,"but is not endorsed or certified by TMDB.",muted,340,small,20);
+    }
     text(34,686,hints,white,1212,small,24);
 }
 int View::columns(const Catalog& c)const{
@@ -120,14 +128,23 @@ long View::move(const Catalog& c,size_t selected,int dx,int dy)const{
     if(dx>0)return static_cast<long>(std::min(selected+1,n-1));
     return static_cast<long>(selected);
 }
-bool View::image(const std::string& url,const std::string& key,SDL_Rect bounds,bool cover){
-    auto* t=images?images->get(url,key):nullptr;if(!t)return false;int w=0,h=0;SDL_QueryTexture(t,nullptr,nullptr,&w,&h);if(!w||!h)return false;
+bool View::image(const std::string& url,const std::string& key,SDL_Rect bounds,bool cover,const Entry* title,bool fast){
+    auto* t=images?images->get(url,key,title,fast):nullptr;if(!t)return false;int w=0,h=0;
+    if(SDL_QueryTexture(t,nullptr,nullptr,&w,&h)!=0||!w||!h||bounds.w<=0||bounds.h<=0)return false;
+    SDL_Rect src{0,0,w,h},dst=bounds;
     if(cover){
         const double scale=std::max(static_cast<double>(bounds.w)/w,static_cast<double>(bounds.h)/h);
-        const int sw=static_cast<int>(bounds.w/scale),sh=static_cast<int>(bounds.h/scale);
-        SDL_Rect src{(w-sw)/2,(h-sh)/3,sw,sh};SDL_RenderCopy(renderer,t,&src,&bounds);return true;
+        const int sw=std::max(1,static_cast<int>(bounds.w/scale)),sh=std::max(1,static_cast<int>(bounds.h/scale));
+        src={(w-sw)/2,(h-sh)/3,sw,sh};
+    }else{
+        const double scale=std::min(static_cast<double>(bounds.w)/w,static_cast<double>(bounds.h)/h);
+        const int dw=std::max(1,int(w*scale)),dh=std::max(1,int(h*scale));
+        dst={bounds.x+(bounds.w-dw)/2,bounds.y+(bounds.h-dh)/2,dw,dh};
     }
-    const double scale=std::min(static_cast<double>(bounds.w)/w,static_cast<double>(bounds.h)/h);SDL_Rect dst{bounds.x+(bounds.w-int(w*scale))/2,bounds.y+(bounds.h-int(h*scale))/2,int(w*scale),int(h*scale)};SDL_RenderCopy(renderer,t,nullptr,&dst);return true;
+    if(SDL_RenderCopy(renderer,t,&src,&dst)==0)return true;
+    static unsigned render_errors=0;
+    if(render_errors<5){++render_errors;trace("artwork:render_failed");}
+    return false;
 }
 void View::draw_home(const Catalog& c,size_t selected){
     const auto rows=rows_of(c);const bool content=nav_focus<0;
@@ -141,7 +158,7 @@ void View::draw_home(const Catalog& c,size_t selected){
             const Entry& e=c.entries[r.start];const SDL_Rect box{left,top,1212,hero_h};
             round(box,14,card);
             round({left+700,top,512,hero_h},14,red_deep);rect({left+700,top,20,hero_h},red_deep);
-            if(!e.artwork_cache.empty())image(e.artwork,e.artwork_cache,{left+720,top+10,472,hero_h-20});
+            image(e.artwork,e.artwork_cache,{left+720,top+10,472,hero_h-20},false,&e);
             rect({left,top+18,5,hero_h-36},red);
             text(left+32,top+26,"Continua viendo",cyan,600,small);
             text(left+32,top+50,e.show.empty()?plain_title(e):e.show,white,640,heading,40);
@@ -170,14 +187,14 @@ void View::draw_home(const Catalog& c,size_t selected){
             round(cardr,12,chosen?card_alt:card);
             if(media){
                 round({x,cy,card_w,112},12,{30,42,80,255});rect({x,cy+100,card_w,12},{30,42,80,255});
-                if(!e.artwork_cache.empty())image(e.artwork,e.artwork_cache,{x,cy,card_w,112},true);
+                image(e.artwork,e.artwork_cache,{x,cy,card_w,112},true,&e);
                 progress_bar({x+10,cy+118,card_w-20,4},e.progress,red);
                 text(x+10,cy+126,e.display_title.empty()?plain_title(e):e.display_title,white,card_w-20,small,20);
                 text(x+10,cy+146,e.badge,chosen?cyan:muted,card_w-20,small,20);
             }else{
                 if(e.kind==EntryKind::Channel){
                     round({x+10,cy+12,56,40},8,{30,42,80,255});
-                    if(!e.artwork_cache.empty())image(e.artwork,e.artwork_cache,{x+12,cy+14,52,36});
+                    image(e.artwork,e.artwork_cache,{x+12,cy+14,52,36},false,&e);
                     round({x+card_w-18,cy+10,8,8},4,red);
                     text(x+76,cy+10,e.title,white,card_w-96,small,44);
                 }else{
@@ -208,7 +225,7 @@ void View::draw_grid(const Catalog& c,size_t selected,bool full_memory){
     }
     if(detail(c)){
         round({34,154,1212,132},14,card);rect({34,170,5,100},red);
-        round({52,162,84,116},8,{30,42,80,255});image(c.artwork,c.artwork_cache,{54,164,80,112});
+        round({52,162,84,116},8,{30,42,80,255});image(c.artwork,c.artwork_cache,{54,164,80,112},false,&c.entries.front());
         text(156,166,"Listo para ver",cyan,800,small);
         text(156,192,c.description.empty()?"Elige una pelicula o un episodio para comenzar.":c.description,muted,1070,small,88);top=306;
     }
@@ -223,7 +240,7 @@ void View::draw_grid(const Catalog& c,size_t selected,bool full_memory){
         const int art_h=poster?h-62:channel?h-52:detail(c)?70:124;
         round({x+6,y+6,w-12,art_h},9,{30,42,80,255});
         const bool cover=!poster&&!channel&&e.kind==EntryKind::Episode;
-        if(e.artwork_cache.empty()||!image(e.artwork,e.artwork_cache,cover?SDL_Rect{x+6,y+6,w-12,art_h}:SDL_Rect{x+10,y+9,w-20,art_h-6},cover)){
+        if(!image(e.artwork,e.artwork_cache,cover?SDL_Rect{x+6,y+6,w-12,art_h}:SDL_Rect{x+10,y+9,w-20,art_h-6},cover,&e,c.vod_page&&poster)){
             const char* icon=poster?(e.program_type=="0"?"SERIES":"CINE"):channel?"TV":e.kind==EntryKind::Favorites?"*":e.kind==EntryKind::Resume?">":e.kind==EntryKind::SearchAction?"?":e.kind==EntryKind::Section?(e.program_type=="0"?"SERIES":"CINE"):e.kind==EntryKind::LiveSection?"EN VIVO":e.kind==EntryKind::Episode?">":"+";
             text(x+16,y+std::max(12,(art_h-36)/2),icon,chosen?cyan:muted,w-30,heading,45);
         }
@@ -241,7 +258,7 @@ void View::draw_wide_card(const Entry& e,SDL_Rect r,bool chosen){
     if(chosen)glow(r,14);
     round(r,14,chosen?card_alt:card);
     const SDL_Rect art{r.x+10,r.y+10,128,r.h-20};round(art,9,{30,42,80,255});
-    if(e.artwork_cache.empty()||!image(e.artwork,e.artwork_cache,art))text(art.x+40,art.y+art.h/2-20,e.kind==EntryKind::Asset&&e.program_type=="0"?"SE":">",muted,60,heading);
+    if(!image(e.artwork,e.artwork_cache,art,false,&e))text(art.x+40,art.y+art.h/2-20,e.kind==EntryKind::Asset&&e.program_type=="0"?"SE":">",muted,60,heading);
     const int tx=r.x+154,tw=r.w-168;
     if(e.kind==EntryKind::Asset){
         text(tx,r.y+14,e.title,white,tw,font,84);
@@ -257,6 +274,18 @@ void View::draw_wide_card(const Entry& e,SDL_Rect r,bool chosen){
     progress_bar({tx,r.y+r.h-22,tw,6},e.progress,red);
 }
 void View::draw(const Catalog& c,size_t selected,const std::string& status,bool full_memory){
+    if(images&&(c.vod_page||!visible_vod.empty())){
+        std::vector<std::string> next;
+        if(c.vod_page){
+            const size_t count=static_cast<size_t>(page_size(c)),start=(selected/count)*count;
+            for(size_t i=start;i<c.entries.size()&&i<start+count;++i){
+                const auto& entry=c.entries[i];
+                if(entry.kind==EntryKind::Asset)
+                    next.push_back(entry.content_id+"\n"+entry.artwork_cache+"\n"+entry.title);
+            }
+        }
+        if(next!=visible_vod){images->prioritize_page();visible_vod=std::move(next);}
+    }
     poll_images();hits.clear();background();
     if(is_home(c)){draw_home(c,selected);
         footer(status,"A Abrir   B Volver   X Buscar   Y Inicio   Arriba: pestanas   - Recientes   + Salir");}
@@ -271,7 +300,7 @@ int View::hit(const Catalog&,size_t,int x,int y)const{
     return -1;
 }
 void View::close(){
-    images.reset();for(auto** f:{&font,&small,&large,&heading})if(*f){TTF_CloseFont(*f);*f=nullptr;}
+    visible_vod.clear();images.reset();for(auto** f:{&font,&small,&large,&heading})if(*f){TTF_CloseFont(*f);*f=nullptr;}
     if(renderer){SDL_DestroyRenderer(renderer);renderer=nullptr;}if(window){SDL_DestroyWindow(window);window=nullptr;}if(TTF_WasInit())TTF_Quit();if(SDL_WasInit(SDL_INIT_VIDEO))SDL_Quit();
 }
 }

@@ -1,9 +1,15 @@
 #include "artwork.hpp"
+#include "trace.hpp"
+#include "tmdb.hpp"
 #include <curl/curl.h>
+#ifdef __SWITCH__
+#include "vpn.hpp"
+#endif
 #include <png.h>
 #include <jpeglib.h>
 #include <webp/decode.h>
 #include <csetjmp>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -17,16 +23,27 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <ctime>
+#include <chrono>
+#include <array>
 namespace xs {
 #ifdef __SWITCH__
 static const char* directory="sdmc:/switch/xuperswitch/artwork/";
 static const char* ca="sdmc:/switch/xuperswitch/cacert.pem";
+static const char* token_path="sdmc:/switch/xuperswitch/tmdb.token";
+static const char* logo_path="sdmc:/switch/xuperswitch/tmdb-logo.png";
 #else
 static const char* directory="artwork/";
 static const char* ca="cacert.pem";
+static const char* token_path="tmdb.token";
+static const char* logo_path="tmdb-logo.png";
 #endif
 static constexpr size_t limit=3*1024*1024;
 static size_t receive(char* p,size_t s,size_t n,void* u){auto* b=static_cast<std::string*>(u);if(s&&n>limit/s)return 0;const size_t bytes=s*n;if(b->size()+bytes>limit)return 0;b->append(p,bytes);return bytes;}
+static bool temporary_failure(CURLcode curl,long status,long proxy_status){
+    return curl==CURLE_COULDNT_RESOLVE_HOST||curl==CURLE_COULDNT_CONNECT||
+           curl==CURLE_OPERATION_TIMEDOUT||curl==CURLE_RECV_ERROR||curl==CURLE_PARTIAL_FILE||proxy_status==502||
+           status==408||status==502||status==503||status==504;
+}
 struct JpegError {jpeg_error_mgr base;jmp_buf jump;};
 static void jpeg_fail(j_common_ptr p){longjmp(reinterpret_cast<JpegError*>(p->err)->jump,1);}
 static void jpeg_silent(j_common_ptr){}
@@ -57,69 +74,380 @@ static SDL_Surface* decode(const std::string& bytes){
         surface=SDL_CreateRGBSurfaceWithFormat(0,w,h,32,SDL_PIXELFORMAT_RGBA32);
         if(surface&&!WebPDecodeRGBAInto(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size(),static_cast<uint8_t*>(surface->pixels),surface->h*surface->pitch,surface->pitch)){SDL_FreeSurface(surface);return nullptr;}
     }
+    if(surface&&surface->format->format!=SDL_PIXELFORMAT_RGBA32){
+        if(auto* converted=SDL_ConvertSurfaceFormat(surface,SDL_PIXELFORMAT_RGBA32,0)){
+            SDL_FreeSurface(surface);surface=converted;
+        }
+    }
     if(surface&&(surface->w>512||surface->h>768)){
         const double scale=std::min(512.0/surface->w,768.0/surface->h);
         auto* small=SDL_CreateRGBSurfaceWithFormat(0,std::max(1,int(surface->w*scale)),std::max(1,int(surface->h*scale)),32,SDL_PIXELFORMAT_RGBA32);
-        if(small){SDL_BlitScaled(surface,nullptr,small,nullptr);SDL_FreeSurface(surface);surface=small;}
+        if(small){
+            SDL_SetSurfaceBlendMode(surface,SDL_BLENDMODE_NONE);
+            if(SDL_BlitScaled(surface,nullptr,small,nullptr)==0){SDL_FreeSurface(surface);surface=small;}
+            else {SDL_FreeSurface(small);trace("artwork:scale_failed");}
+            SDL_SetSurfaceBlendMode(surface,SDL_BLENDMODE_BLEND);
+        }
     }return surface;
 }
 static void trim_cache(){
     DIR* d=opendir(directory);if(!d)return;struct Item{std::string path;time_t time;size_t size;};std::vector<Item> files;size_t total=0;
     while(auto* e=readdir(d)){std::string name=e->d_name;if(name.size()!=20||name.substr(16)!=".img")continue;struct stat st{};const auto p=std::string(directory)+name;if(stat(p.c_str(),&st)==0&&S_ISREG(st.st_mode)){files.push_back({p,st.st_mtime,static_cast<size_t>(st.st_size)});total+=st.st_size;}}closedir(d);
     std::sort(files.begin(),files.end(),[](const Item& a,const Item& b){return a.time<b.time;});size_t count=files.size();
-    for(const auto& f:files){if(total<=64*1024*1024&&count<=256)break;if(std::remove(f.path.c_str())==0){total-=f.size;--count;}}
+    for(const auto& f:files){if(total<=192*1024*1024&&count<=768)break;if(std::remove(f.path.c_str())==0){total-=f.size;--count;}}
+}
+static std::string read_token(){
+    std::ifstream file(token_path,std::ios::binary);
+    if(!file)return {};
+    char buffer[2049];file.read(buffer,sizeof(buffer));
+    const std::string raw(buffer,static_cast<size_t>(file.gcount()));
+    const auto first=raw.find_first_not_of(" \t\r\n");
+    if(file.bad()||raw.size()>=sizeof(buffer)||first==std::string::npos){
+        trace("artwork:tmdb_bad_token_file");return {};
+    }
+    auto token=raw.substr(first,raw.find_last_not_of(" \t\r\n")-first+1);
+    if(token.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")!=std::string::npos){
+        trace("artwork:tmdb_bad_token_file");return {};
+    }
+    return token;
+}
+static SDL_Surface* read_cover(const std::string& path,bool allow_old=false){
+    struct stat info{};
+    if(stat(path.c_str(),&info)!=0||info.st_size<=0||static_cast<size_t>(info.st_size)>limit||
+       (!allow_old&&std::time(nullptr)-info.st_mtime>=30*86400))return nullptr;
+    std::ifstream file(path,std::ios::binary);
+    return decode(std::string(std::istreambuf_iterator<char>(file),{}));
+}
+static bool save_cover(const std::string& path,const std::string& bytes){
+    const auto tmp=path+".tmp";std::ofstream f(tmp,std::ios::binary);
+    f.write(bytes.data(),bytes.size());f.close();
+    if(f.good()){
+        std::remove(path.c_str());
+        if(std::rename(tmp.c_str(),path.c_str())==0)return true;
+        trace("artwork:cache_rename_failed");
+    }else trace("artwork:cache_write_failed");
+    return false;
+}
+static void network_options(CURL* curl,bool has_ca){
+    curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,4L);
+    curl_easy_setopt(curl,CURLOPT_TIMEOUT,8L);
+#ifdef __SWITCH__
+    if(const char* proxy=vpn_proxy()){
+        curl_easy_setopt(curl,CURLOPT_PROXY,proxy);
+        curl_easy_setopt(curl,CURLOPT_NOPROXY,"");
+        curl_easy_setopt(curl,CURLOPT_HTTPPROXYTUNNEL,1L);
+        curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,25L);
+        curl_easy_setopt(curl,CURLOPT_TIMEOUT,35L);
+    }
+#endif
+    curl_easy_setopt(curl,CURLOPT_SSL_VERIFYPEER,1L);
+    curl_easy_setopt(curl,CURLOPT_SSL_VERIFYHOST,2L);
+    if(has_ca)curl_easy_setopt(curl,CURLOPT_CAINFO,ca);
 }
 struct Artwork::Impl {
-    SDL_Renderer* renderer;std::mutex mutex;std::condition_variable wake;bool stop=false;std::thread worker;
-    struct Job{std::string url,key;};struct Ready{std::string key;SDL_Surface* surface;};
+    SDL_Renderer* renderer;std::mutex mutex,cache_mutex;std::condition_variable wake;bool stop=false;
+    std::array<std::thread,4> workers;
+    struct Job{std::string url,key,original_key,tmdb_key,public_key;PosterQuery query;bool retried=false,fast=false;unsigned page=0;};
+    struct Transfer{Impl* owner;unsigned page;};
+    struct Ready{std::string key;SDL_Surface* surface;};
     struct Texture{SDL_Texture* value;uint64_t used;};
+    struct Client{
+        std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> handle{nullptr,curl_easy_cleanup};
+        std::string origin;
+        CURL* open(const std::string& url){
+            const size_t start=url.find("://")+3;
+            const auto next=url.substr(0,url.find_first_of("/?#",start));
+            // Release the previous tunnel before opening a connection to a different host.
+            if(origin!=next){handle.reset();origin=next;}
+            if(!handle)handle.reset(curl_easy_init());
+            return handle.get();
+        }
+    };
     std::deque<Job> jobs;std::deque<Ready> ready;std::set<std::string> pending,failed;std::map<std::string,Texture> textures;uint64_t clock=0;
-    explicit Impl(SDL_Renderer* r):renderer(r){mkdir(directory,0777);worker=std::thread([this]{run();});}
-    static int progress(void* self,curl_off_t,curl_off_t,curl_off_t,curl_off_t){auto* p=static_cast<Impl*>(self);std::lock_guard<std::mutex> lock(p->mutex);return p->stop?1:0;}
-    void run(){
-        curl_global_init(CURL_GLOBAL_DEFAULT);
-        while(true){Job j;{std::unique_lock<std::mutex> lock(mutex);wake.wait(lock,[&]{return stop||!jobs.empty();});if(stop)break;j=jobs.front();jobs.pop_front();}
-            std::string bytes;const auto path=std::string(directory)+j.key+".img";struct stat st{};
-            if(stat(path.c_str(),&st)==0&&st.st_size>0&&static_cast<size_t>(st.st_size)<=limit&&(j.url.empty()||std::time(nullptr)-st.st_mtime<30*86400)){
-                std::ifstream f(path,std::ios::binary);bytes.assign(std::istreambuf_iterator<char>(f),{});
+    const std::string token;
+    const bool has_ca;
+    SDL_Texture* logo=nullptr;
+    bool unauthorized=false;
+    bool curl_ready=false;
+    bool queue_changed=false;
+    unsigned cache_writes=0;
+    unsigned page=0;
+    std::chrono::steady_clock::time_point retry_after{};
+    SDL_Texture* request(const std::string& url,const std::string& original_key,const Entry* title,bool fast);
+    explicit Impl(SDL_Renderer* r):renderer(r),token(read_token()),has_ca(std::ifstream(ca).good()){
+        if(!token.empty()){
+            if(auto* surface=read_cover(logo_path,true)){
+                logo=SDL_CreateTextureFromSurface(renderer,surface);
+                SDL_FreeSurface(surface);
             }
-            SDL_Surface* surface=decode(bytes);
-            if(!surface&&!j.url.empty()){
-                bytes.clear();auto* c=curl_easy_init();if(c){
-                    curl_easy_setopt(c,CURLOPT_URL,j.url.c_str());curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,4L);curl_easy_setopt(c,CURLOPT_TIMEOUT,8L);
-                    curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,receive);curl_easy_setopt(c,CURLOPT_WRITEDATA,&bytes);curl_easy_setopt(c,CURLOPT_ACCEPT_ENCODING,"");
-                    curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYHOST,2L);
-                    std::ifstream cert(ca);if(cert.good())curl_easy_setopt(c,CURLOPT_CAINFO,ca);
-                    curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,1L);curl_easy_setopt(c,CURLOPT_MAXREDIRS,3L);
-#if LIBCURL_VERSION_NUM >= 0x075500
-                    curl_easy_setopt(c,CURLOPT_PROTOCOLS_STR,"http,https");curl_easy_setopt(c,CURLOPT_REDIR_PROTOCOLS_STR,j.url.rfind("https://",0)==0?"https":"http,https");
-#else
-                    curl_easy_setopt(c,CURLOPT_PROTOCOLS,CURLPROTO_HTTP|CURLPROTO_HTTPS);curl_easy_setopt(c,CURLOPT_REDIR_PROTOCOLS,j.url.rfind("https://",0)==0?CURLPROTO_HTTPS:CURLPROTO_HTTP|CURLPROTO_HTTPS);
-#endif
-                    curl_easy_setopt(c,CURLOPT_NOPROGRESS,0L);curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,progress);curl_easy_setopt(c,CURLOPT_XFERINFODATA,this);
-                    long code=0;const auto rc=curl_easy_perform(c);curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code);curl_easy_cleanup(c);
-                    if(rc==CURLE_OK&&code==200)surface=decode(bytes);
-                }
-                if(surface){const auto tmp=path+".tmp";std::ofstream f(tmp,std::ios::binary);f.write(bytes.data(),bytes.size());f.close();if(f.good()){std::remove(path.c_str());std::rename(tmp.c_str(),path.c_str());}trim_cache();}
-            }
-            {std::lock_guard<std::mutex> lock(mutex);ready.push_back({j.key,surface});}
-        }curl_global_cleanup();
+        }
+        mkdir(directory,0777);
+        curl_ready=curl_global_init(CURL_GLOBAL_DEFAULT)==CURLE_OK;
+        for(auto& worker:workers)worker=std::thread([this]{run();});
     }
-    ~Impl(){ {std::lock_guard<std::mutex> lock(mutex);stop=true;}wake.notify_all();worker.join();for(auto& p:ready)if(p.surface)SDL_FreeSurface(p.surface);for(auto& p:textures)SDL_DestroyTexture(p.second.value);}
+    static int progress(void* data,curl_off_t,curl_off_t,curl_off_t,curl_off_t){
+        const auto& transfer=*static_cast<Transfer*>(data);
+        auto& p=*transfer.owner;
+        std::lock_guard<std::mutex> lock(p.mutex);
+        return p.stop||p.page!=transfer.page?1:0;
+    }
+    void transfer_options(CURL* c,std::string& bytes,Transfer& transfer){
+        curl_easy_reset(c);
+        network_options(c,has_ca);
+        // The VPN has a limited number of proxy workers. Keep at most one idle connection per loader.
+        curl_easy_setopt(c,CURLOPT_MAXCONNECTS,1L);
+        curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);
+        curl_easy_setopt(c,CURLOPT_MAXFILESIZE_LARGE,static_cast<curl_off_t>(limit));
+        curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,receive);
+        curl_easy_setopt(c,CURLOPT_WRITEDATA,&bytes);
+        curl_easy_setopt(c,CURLOPT_ACCEPT_ENCODING,"");
+        curl_easy_setopt(c,CURLOPT_NOPROGRESS,0L);
+        curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,progress);
+        curl_easy_setopt(c,CURLOPT_XFERINFODATA,&transfer);
+    }
+    enum class CoverSource { TmdbSearch, TmdbImage, Cinemeta, Metahub };
+    bool cover_download(Client& client,const std::string& url,std::string& bytes,CoverSource source,const Job& job){
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(stop||page!=job.page)return false;
+        }
+        const bool api=source==CoverSource::TmdbSearch;
+        const bool search=api||source==CoverSource::Cinemeta;
+        auto* curl=client.open(url);if(!curl)return false;
+        curl_slist* headers=nullptr;
+        if(api){
+            headers=curl_slist_append(nullptr,("Authorization: Bearer "+token).c_str());
+            if(!headers)return false;
+        }
+        Transfer transfer{this,job.page};
+        transfer_options(curl,bytes,transfer);
+        if(headers)curl_easy_setopt(curl,CURLOPT_HTTPHEADER,headers);
+        curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,job.fast?2000L:4000L);
+        curl_easy_setopt(curl,CURLOPT_TIMEOUT_MS,job.fast?(search?2800L:4500L):8000L);
+        curl_easy_setopt(curl,CURLOPT_URL,url.c_str());
+        curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+        curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,"https");
+#else
+        curl_easy_setopt(curl,CURLOPT_PROTOCOLS,CURLPROTO_HTTPS);
+#endif
+        const auto result=curl_easy_perform(curl);
+        long code=0,proxy=0;double elapsed=0;
+        curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&code);
+        curl_easy_getinfo(curl,CURLINFO_HTTP_CONNECTCODE,&proxy);
+        curl_easy_getinfo(curl,CURLINFO_TOTAL_TIME,&elapsed);
+        curl_easy_reset(curl);curl_slist_free_all(headers);
+        constexpr const char* labels[]={"tmdb_search","tmdb_image","cinemeta_search","metahub_image"};
+        char stage[160];std::snprintf(stage,sizeof(stage),"artwork:%s curl=%d http=%ld proxy=%ld ms=%ld bytes=%zu",
+            labels[static_cast<unsigned>(source)],static_cast<int>(result),code,proxy,static_cast<long>(elapsed*1000),bytes.size());trace(stage);
+        if(source==CoverSource::TmdbSearch||source==CoverSource::TmdbImage){
+            std::lock_guard<std::mutex> lock(mutex);
+            if(api&&(code==401||code==403))unauthorized=true;
+            if(code==429)retry_after=std::chrono::steady_clock::now()+std::chrono::minutes(1);
+        }
+        return result==CURLE_OK&&code==200;
+    }
+    SDL_Surface* tmdb_cover(Client& client,const Job& job,std::string& bytes,const char* language,bool& ambiguous){
+        if(job.tmdb_key.empty()||job.query.title.empty())return nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(stop||page!=job.page||unauthorized||std::chrono::steady_clock::now()<retry_after)return nullptr;
+        }
+        char* encoded=curl_easy_escape(nullptr,job.query.title.c_str(),static_cast<int>(job.query.title.size()));
+        if(!encoded)return nullptr;
+        std::string url="https://api.themoviedb.org/3/search/";
+        url+=job.query.series?"tv":"movie";
+        url+="?include_adult=false&query=";url+=encoded;curl_free(encoded);
+        if(!job.query.year.empty()){
+            url+=job.query.series?"&first_air_date_year=":"&primary_release_year=";
+            url+=job.query.year;
+        }
+        bytes.clear();
+        if(!cover_download(client,url+"&language="+language,bytes,CoverSource::TmdbSearch,job))return nullptr;
+        const auto poster=tmdb_poster(job.query,bytes,&ambiguous);
+        if(poster.empty()){trace("artwork:tmdb_no_match");return nullptr;}
+        bytes.clear();
+        const std::string image_base=job.fast?"https://image.tmdb.org/t/p/w185":"https://image.tmdb.org/t/p/w342";
+        if(!cover_download(client,image_base+poster,bytes,CoverSource::TmdbImage,job))return nullptr;
+        auto* surface=decode(bytes);
+        if(surface)trace("artwork:tmdb_cover_ready");
+        else trace("artwork:tmdb_decode_failed");
+        return surface;
+    }
+    SDL_Surface* public_cover(Client& client,const Job& job,std::string& bytes){
+        if(job.public_key.empty())return nullptr;
+        auto id=job.query.imdb_id;
+        if(id.empty()){
+            const auto& title=job.query.original_title.empty()?job.query.title:job.query.original_title;
+            auto* encoded=curl_easy_escape(nullptr,title.c_str(),static_cast<int>(title.size()));
+            if(!encoded)return nullptr;
+            std::string url=job.query.series?"https://v3-cinemeta.strem.io/catalog/series/top/search=":
+                                              "https://v3-cinemeta.strem.io/catalog/movie/top/search=";
+            url+=encoded;url+=".json";curl_free(encoded);
+            bytes.clear();
+            if(!cover_download(client,url,bytes,CoverSource::Cinemeta,job))return nullptr;
+            id=cinemeta_id(job.query,bytes);
+        }
+        if(id.empty()){trace("artwork:cinemeta_no_match");return nullptr;}
+        bytes.clear();
+        const std::string base=job.fast?"https://images.metahub.space/poster/small/":"https://images.metahub.space/poster/medium/";
+        if(!cover_download(client,base+id+"/img",bytes,CoverSource::Metahub,job))return nullptr;
+        auto* surface=decode(bytes);
+        if(surface)trace("artwork:public_cover_ready");
+        return surface;
+    }
+    SDL_Surface* metadata_cover(Client& client,const Job& job,std::string& bytes,std::string& store_path){
+        // A known IMDb ID, an original-language title or a keyless installation benefits most from Cinemeta.
+        const bool public_first=job.query.series||job.tmdb_key.empty()||
+                                !job.query.imdb_id.empty()||!job.query.original_title.empty();
+        SDL_Surface* surface=nullptr;
+        if(public_first)surface=public_cover(client,job,bytes);
+        if(surface){store_path=std::string(directory)+job.public_key+".img";return surface;}
+        bool ambiguous=false;
+        surface=tmdb_cover(client,job,bytes,"es-MX",ambiguous);
+        if(surface){store_path=std::string(directory)+job.tmdb_key+".img";return surface;}
+        if(!public_first)surface=public_cover(client,job,bytes);
+        if(surface){store_path=std::string(directory)+job.public_key+".img";return surface;}
+        if(ambiguous)return nullptr;
+        surface=tmdb_cover(client,job,bytes,"es-AR",ambiguous);
+        if(surface)store_path=std::string(directory)+job.tmdb_key+".img";
+        return surface;
+    }
+    void run(){
+        Client client;
+        while(true){
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                if(client.handle&&!wake.wait_for(lock,std::chrono::seconds(1),[&]{return stop||!jobs.empty();})){
+                    lock.unlock();client.handle.reset();continue;
+                }
+                wake.wait(lock,[&]{return stop||!jobs.empty();});
+                if(stop)break;
+                job=std::move(jobs.front());jobs.pop_front();
+            }
+            const auto path=std::string(directory)+job.original_key+".img";
+            auto* surface=job.original_key.empty()?nullptr:read_cover(path,job.url.empty());
+            if(!surface&&!job.public_key.empty())surface=read_cover(std::string(directory)+job.public_key+".img");
+            if(!surface&&!job.tmdb_key.empty())surface=read_cover(std::string(directory)+job.tmdb_key+".img");
+            bool can_download=curl_ready;
+#ifdef __SWITCH__
+            can_download=can_download&&!vpn_error();
+#endif
+            bool retry=false;
+            std::string bytes,store_path;
+            if(!surface&&can_download&&job.fast&&!job.retried)
+                surface=metadata_cover(client,job,bytes,store_path);
+            if(!surface&&can_download&&!job.url.empty()){
+                bytes.clear();
+                if(auto* curl=client.open(job.url)){
+                    Transfer transfer{this,job.page};
+                    transfer_options(curl,bytes,transfer);
+                    if(job.fast){
+                        curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,4000L);
+                        curl_easy_setopt(curl,CURLOPT_TIMEOUT_MS,8500L);
+                    }else if(!job.public_key.empty()&&!job.retried){
+                        curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,4000L);
+                        curl_easy_setopt(curl,CURLOPT_TIMEOUT_MS,4000L);
+                    }
+                    curl_easy_setopt(curl,CURLOPT_URL,job.url.c_str());
+                    curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,1L);
+                    curl_easy_setopt(curl,CURLOPT_MAXREDIRS,3L);
+                    const bool https=job.url.rfind("https://",0)==0;
+#if LIBCURL_VERSION_NUM >= 0x075500
+                    curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,"http,https");
+                    curl_easy_setopt(curl,CURLOPT_REDIR_PROTOCOLS_STR,https?"https":"http,https");
+#else
+                    curl_easy_setopt(curl,CURLOPT_PROTOCOLS,CURLPROTO_HTTP|CURLPROTO_HTTPS);
+                    curl_easy_setopt(curl,CURLOPT_REDIR_PROTOCOLS,https?CURLPROTO_HTTPS:CURLPROTO_HTTP|CURLPROTO_HTTPS);
+#endif
+                    long code=0,proxy=0;const auto result=curl_easy_perform(curl);
+                    curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&code);
+                    curl_easy_getinfo(curl,CURLINFO_HTTP_CONNECTCODE,&proxy);
+                    curl_easy_reset(curl);
+                    if(result==CURLE_OK&&code==200)surface=decode(bytes);
+                    retry=!job.retried&&!surface&&temporary_failure(result,code,proxy);
+                    char stage[160];std::snprintf(stage,sizeof(stage),
+                        "artwork:download curl=%d http=%ld proxy=%ld bytes=%zu decoded=%d retry=%d",
+                        static_cast<int>(result),code,proxy,bytes.size(),surface!=nullptr,retry);
+                    trace(stage);
+                    if(surface)store_path=path;
+                }
+            }
+            if(!surface&&can_download&&!job.fast&&!job.retried){
+                surface=metadata_cover(client,job,bytes,store_path);
+                if(surface)retry=false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if(page!=job.page&&!surface){pending.erase(job.key);queue_changed=true;}
+                else if(retry&&!stop){job.retried=true;jobs.push_back(std::move(job));}
+                else ready.push_back({job.key,surface});
+            }
+            if(!store_path.empty()){
+                std::lock_guard<std::mutex> lock(cache_mutex);
+                if(save_cover(store_path,bytes)&&++cache_writes>=24){trim_cache();cache_writes=0;}
+            }
+        }
+    }
+    ~Impl(){
+        {std::lock_guard<std::mutex> lock(mutex);stop=true;}
+        wake.notify_all();for(auto& worker:workers)worker.join();
+        if(cache_writes)trim_cache();
+        if(curl_ready)curl_global_cleanup();
+        for(auto& job:ready)if(job.surface)SDL_FreeSurface(job.surface);
+        for(auto& texture:textures)SDL_DestroyTexture(texture.second.value);
+        if(logo)SDL_DestroyTexture(logo);
+    }
 };
 Artwork::Artwork(SDL_Renderer* r):impl(new Impl(r)){}
 Artwork::~Artwork()=default;
-SDL_Texture* Artwork::get(const std::string& url,const std::string& key){
-    auto& p=*impl;if(key.size()!=16||key.find_first_not_of("0123456789abcdef")!=std::string::npos)return nullptr;
-    const auto i=p.textures.find(key);if(i!=p.textures.end()){i->second.used=++p.clock;return i->second.value;}
-    if(!url.empty()&&(!valid_source(url)||(url.rfind("http://",0)!=0&&url.rfind("https://",0)!=0)))return nullptr;
-    std::lock_guard<std::mutex> lock(p.mutex);if(p.failed.count(key)||p.pending.count(key)||p.jobs.size()>=20)return nullptr;
-    p.pending.insert(key);p.jobs.push_back({url,key});p.wake.notify_one();return nullptr;
+bool Artwork::tmdb_enabled()const{return !impl->token.empty();}
+SDL_Texture* Artwork::tmdb_logo()const{return impl->logo;}
+SDL_Texture* Artwork::get(const std::string& url,const std::string& original_key,const Entry* title,bool visible_vod){
+    return impl->request(url,original_key,title,visible_vod);
 }
-bool Artwork::poll(){auto& p=*impl;std::deque<Impl::Ready> ready;{std::lock_guard<std::mutex> lock(p.mutex);ready.swap(p.ready);}
-    for(auto& r:ready){p.pending.erase(r.key);if(!r.surface){p.failed.insert(r.key);continue;}auto* t=SDL_CreateTextureFromSurface(p.renderer,r.surface);SDL_FreeSurface(r.surface);if(!t){p.failed.insert(r.key);continue;}
+SDL_Texture* Artwork::Impl::request(const std::string& url,const std::string& original_key,const Entry* title,bool fast){
+    const bool valid_key=original_key.size()==16&&original_key.find_first_not_of("0123456789abcdef")==std::string::npos;
+    const bool valid_url=valid_key&&valid_source(url)&&(url.rfind("http://",0)==0||url.rfind("https://",0)==0);
+    const auto query=title?tmdb_query(*title):PosterQuery{};
+    const auto public_key=query.title.empty()&&query.imdb_id.empty()?std::string{}:
+        artwork_key(std::string(query.series?"cinemeta:tv:":"cinemeta:movie:")+
+                    (query.imdb_id.empty()?query.year+":"+query.title:query.imdb_id));
+    const auto tmdb_key=query.title.empty()||token.empty()?std::string{}:
+        artwork_key(std::string(query.series?"tmdb:tv:":"tmdb:movie:")+query.year+":"+query.title);
+    if(public_key.empty()&&(!valid_key||(!url.empty()&&!valid_url)))return nullptr;
+    const auto key=(valid_key?original_key:std::string{})+public_key;
+    const auto i=textures.find(key);
+    if(i!=textures.end()){
+        i->second.used=++clock;return i->second.value;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    if(failed.count(key)||pending.count(key)||jobs.size()>=32)return nullptr;
+    pending.insert(key);
+    Job job{valid_url?url:std::string{},key,valid_key?original_key:std::string{},tmdb_key,public_key,query,false,fast,page};
+    jobs.push_back(std::move(job));
+    wake.notify_one();return nullptr;
+}
+void Artwork::prioritize_page(){
+    auto& p=*impl;
+    std::lock_guard<std::mutex> lock(p.mutex);
+    ++p.page;
+    p.failed.clear();
+    for(const auto& job:p.jobs)p.pending.erase(job.key);
+    p.jobs.clear();
+}
+bool Artwork::poll(){auto& p=*impl;std::deque<Impl::Ready> ready;bool changed;
+    {std::lock_guard<std::mutex> lock(p.mutex);ready.swap(p.ready);changed=p.queue_changed;p.queue_changed=false;}
+    for(auto& r:ready){p.pending.erase(r.key);
+        const bool has_surface=r.surface!=nullptr;
+        SDL_Texture* t=nullptr;
+        if(has_surface){t=SDL_CreateTextureFromSurface(p.renderer,r.surface);SDL_FreeSurface(r.surface);}
+        if(!has_surface){p.failed.insert(r.key);continue;}
+        if(!t){trace("artwork:texture_failed");p.failed.insert(r.key);continue;}
+        trace("artwork:texture_ready");
         if(p.textures.size()>=32){auto old=std::min_element(p.textures.begin(),p.textures.end(),[](const auto& a,const auto& b){return a.second.used<b.second.used;});SDL_DestroyTexture(old->second.value);p.textures.erase(old);}
         p.textures.emplace(r.key,Impl::Texture{t,++p.clock});
-    }return !ready.empty();
+    }return changed||!ready.empty();
 }
 }

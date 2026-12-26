@@ -8,7 +8,10 @@ class Artwork {
 public:
     explicit Artwork(SDL_Renderer* renderer);
     ~Artwork();
-    SDL_Texture* get(const std::string& url,const std::string& key);
+    SDL_Texture* get(const std::string& url,const std::string& key,const Entry* title=nullptr,bool visible_vod=false);
+    void prioritize_page();
+    bool tmdb_enabled() const;
+    SDL_Texture* tmdb_logo() const;
     bool poll();
 };
 }

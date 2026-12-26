@@ -23,6 +23,8 @@ device_state.json
 playback_state.json
 library_state.json
 subtitle_cache.srt
+proton.conf
+tmdb.token
 .env
 .env.*
 __pycache__/
@@ -30,7 +32,6 @@ __pycache__/
 font.ttf
 cacert.pem
 
-!service.template.json
 !packaging/runtime/switch/xuperswitch/font.ttf
 !packaging/runtime/switch/xuperswitch/cacert.pem
 /dist/

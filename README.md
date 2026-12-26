@@ -3,12 +3,27 @@
 Cliente homebrew nativo para Nintendo Switch. Proyecto comunitario en C++17,
 libnx, SDL2 y libmpv. Version del codigo: **0.14.3**.
 
+
+Este fork parte de [XuperTV NX 0.14.3](https://github.com/ohquebacan/Xuper-TV-by-JonaRuacho), basado en el proyecto de [Jona Ruacho](https://github.com/jonaruacho/Xuper-TV-by-JonaRuacho).
+
 ## Descargar para usar en Switch
 
-Ve a [**Releases**](https://github.com/ohquebacan/Xuper-TV-by-JonaRuacho/releases/latest) y descarga el ZIP terminado en **_Switch.zip**. Copia su
-carpeta `switch` a la SD y abre hbmenu con memoria completa. Consulta
-[INSTALAR.md](INSTALAR.md). El primer inicio genera una identidad local propia;
-no necesitas compilar ni configurar desde una APK para este paquete.
+En **Releases de este fork**, descarga el ZIP terminado en **_Switch.zip** cuando
+haya una versión disponible. Copia su carpeta `switch` a la raíz de la
+microSD. También puedes [compilar el NRO](BUILD.md). Abre hbmenu con memoria
+completa, manteniendo **R** al iniciar un juego.
+
+Para acceder al catálogo, cada usuario debe colocar estos archivos junto a
+`xuperswitch.nro`, en `switch/xuperswitch/`:
+
+| Archivo | Uso |
+| --- | --- |
+| `proton.conf` | **Obligatorio.** Perfil WireGuard que el usuario genera en su cuenta de Proton VPN. Usa un `Endpoint` IPv4 numérico, un DNS IPv4 y una ruta IPv4 completa. |
+| `service.json` | **Obligatorio para el catálogo.** Configuración autorizada del servicio. En una instalación nueva, se puede usar una plantilla autorizada propia para que la app cree la identidad local. |
+| `tmdb.token` | **Opcional.** Credencial personal de TMDB para buscar portadas adicionales. Cinemeta y Metahub aportan portadas sin cuenta. |
+
+Consulta [INSTALAR.md](INSTALAR.md) para preparar los archivos y actualizar
+una instalación existente. Conserva `device_state.json` al actualizar.
 
 ## Funciones
 
@@ -20,16 +35,35 @@ no necesitas compilar ni configurar desde una APK para este paquete.
   datos y formatos compatibles que entregue el servicio.
 - Recientes: lo ultimo que viste y el capitulo y minuto donde te quedaste.
 
-El usuario confirma reproduccion de TV, peliculas y series con la base 0.13.
-La interfaz 0.14 paso pruebas locales; requiere validacion en consola. Consulta
-[VALIDACION.md](VALIDACION.md) y [RANGER.md](RANGER.md) para los limites conocidos.
+
+## Mejoras de este fork
+
+- WireGuard integrado en el NRO. Si falta `proton.conf` o es inválido, la app
+  muestra un aviso antes de entrar al catálogo. Si el túnel falla, el cliente
+  bloquea la salida directa.
+- La grilla aparece al recibir el catálogo. Las portadas visibles se cargan
+  en segundo plano con hasta cuatro descargas en paralelo, reutilización de
+  conexiones y caché en la SD.
+- Cinemeta y Metahub ofrecen miniaturas sin credenciales. TMDB se usa si el
+  usuario agrega su token.
+- Las series se buscan por su título base. Por ejemplo, **BoJack Horseman T3**
+  puede reutilizar la portada de la serie y conserva su nombre en la grilla.
+- Compatibilidad con compilaciones de libmpv que prescinden de los scripts y
+  diagnósticos de red y portadas sin registrar credenciales.
+
+La versión de prueba anterior reprodujo películas en una Switch. La búsqueda
+por temporada se verificó en PC y la precarga ya no bloquea la grilla. Consulta
+[VALIDACION.md](VALIDACION.md) y [RANGER.md](RANGER.md) para ver el alcance de
+esas pruebas y los límites de reproducción.
 
 ## Contenido del repositorio
 
-Se publica el codigo del cliente, herramientas, pruebas sinteticas y avisos de
-licencia. No incluye APK, bibliotecas Android propietarias, archivos de cuenta,
-identidad de instalacion, registros ni catalogos del usuario. La plantilla
-publica contiene parametros comunes de conexion, no datos de cuenta. Tampoco incorpora un servicio de television o una suscripcion.
+Se publica el código del cliente, los recursos de instalación, las pruebas
+sintéticas y los avisos de licencia. El repositorio y el paquete público
+excluyen perfiles WireGuard, tokens de TMDB, configuraciones reales del
+servicio, identidades, registros, catálogos personales y archivos APK.
+`service.example.json` es una referencia ficticia. La app requiere acceso
+autorizado al servicio para cargar el catálogo y reproducir contenido.
 
 ## Compilar
 
@@ -45,21 +79,17 @@ El resultado es `xuperswitch.nro`. Las bibliotecas de Linux/Windows no sirven
 para enlazar el ejecutable de Switch. Este repositorio no promete una compilacion
 con cualquier variante de libmpv; BUILD.md documenta las versiones utilizadas.
 
-## Configuracion local
 
-La configuracion real se genera localmente, a partir de tu propia copia compatible:
+## Configuración local
 
-```sh
-python3 -m pip install -r tools/requirements.txt
-python3 tools/configure_from_apk.py /ruta/a/tu.apk --output private/service.json
-```
+El [perfil WireGuard de Proton](https://protonvpn.com/support/wireguard-configurations)
+se guarda como `switch/xuperswitch/proton.conf` en la microSD.
 
-Tambien se incluye `service.example.json` como referencia de campos; sus valores
-son ficticios y no conectan con ningun proveedor. No publiques el archivo generado.
-Copia tu configuracion a `sdmc:/switch/xuperswitch/service.json` y proporciona
-`font.ttf` y un paquete CA actualizado en `cacert.pem`. Puedes usar DejaVu Sans,
-conservando su licencia incluida. Abre hbmenu con memoria completa: mantener R
-al iniciar un juego. No borres `device_state.json` al actualizar.
+Para el catálogo, reutiliza tu `service.json` autorizado. Si dispones de una
+plantilla de conexión autorizada para una instalación nueva, guárdala
+localmente como `service.template.json`. La app usará esa plantilla para
+generar su identidad local y guardar `service.json`. El paquete de instalación
+incluye la fuente y el almacén público de certificados. Consulta [INSTALAR.md](INSTALAR.md).
 
 ## Pruebas locales
 
@@ -68,7 +98,7 @@ libmbedtls-dev, python3 y las dependencias Python de pruebas. Luego:
 
 ```sh
 python3 -m pip install -r tests/requirements.txt
-make -f Makefile.host test test-ranger test-errors test-state test-saved test-service
+make -f Makefile.host test test-ranger test-errors test-state test-saved test-service test-vpn-profile test-tmdb
 ```
 
 Las pruebas usan localhost y datos sinteticos. Los ensayos graficos requieren

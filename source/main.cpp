@@ -16,7 +16,7 @@
 #include <atomic>
 #ifdef __SWITCH__
 #include <switch.h>
-
+#include "vpn.hpp"
 #endif
 static bool search_keyboard(xs::View& view,const xs::Catalog& catalog,size_t selected,bool full_memory,std::string& value) {
 #ifdef __SWITCH__
@@ -51,7 +51,14 @@ int main(int argc,char** argv){
     const char* path=argc>1?argv[1]:
 #ifdef __SWITCH__
         "sdmc:/switch/xuperswitch/catalog.m3u";
-    Result rc=socketInitializeDefault();const bool network=R_SUCCEEDED(rc);
+    xs::vpn_load_profile();
+    bool network=false;
+    if(xs::vpn_profile_ready()){
+        auto sockets=*socketGetDefaultInitConfig();
+        sockets.num_bsd_sessions=8;
+        network=R_SUCCEEDED(socketInitialize(&sockets));
+    }
+    xs::vpn_start(network);
     PadState pad;padConfigureInput(1,HidNpadStyleSet_NpadStandard);padInitializeDefault(&pad);
     const auto type=appletGetAppletType();
     const bool full_memory=type==AppletType_Application||type==AppletType_SystemApplication;
@@ -65,10 +72,30 @@ int main(int argc,char** argv){
     xs::View view;std::string error;
     if(!view.open(error)){xs::trace("main:view_failed");std::fprintf(stderr,"Pantalla: %s\n",error.c_str());
 #ifdef __SWITCH__
+        xs::vpn_stop();
         if(network)socketExit();
 #endif
         return 1;
     }
+#ifdef __SWITCH__
+    if(const char* blocked=xs::vpn_error()){
+        const std::string message=std::string(blocked)+"\nB o +: salir";
+        while(appletMainLoop()){
+            padUpdate(&pad);
+            if(padGetButtonsDown(&pad)&(HidNpadButton_B|HidNpadButton_Plus))break;
+            SDL_Event event;
+            bool quit=false;
+            while(SDL_PollEvent(&event))if(event.type==SDL_QUIT)quit=true;
+            if(quit)break;
+            view.splash(message);
+            SDL_Delay(25);
+        }
+        view.close();
+        xs::vpn_stop();
+        if(network)socketExit();
+        return 1;
+    }
+#endif
     xs::PlaybackHistory playback_history;
     xs::SavedCatalog saved(
 #ifdef __SWITCH__
@@ -364,6 +391,7 @@ int main(int argc,char** argv){
     }
     xs::trace("main:close_view");view.close();
 #ifdef __SWITCH__
+    xs::vpn_stop();
     if(network)socketExit();
 #endif
     xs::trace("main:exit");return 0;

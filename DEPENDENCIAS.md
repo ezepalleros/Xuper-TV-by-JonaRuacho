@@ -17,16 +17,25 @@ fuentes, licencias y recetas de compilacion estan disponibles en:
   https://github.com/xfangfang/wiliwili (paquete 7.1-1).
 - cURL: https://github.com/curl/curl
 - mbedTLS: https://github.com/Mbed-TLS/mbedtls
+- lwIP 2.2.1 (77dcd25a72509eb83f72b033d219b1d40cd8eb95), con el port POSIX
+  adaptado a libnx. Fuentes en `third_party/lwip`. https://github.com/lwip-tcpip/lwip
+- wireguard-lwip (cfba91666590e86bd67842c71cedf9a423be823a), adaptado para
+  enviar datagramas por el socket de Horizon y cancelar el temporizador al
+  cerrar. Fuentes en `third_party/wireguard-lwip`. https://github.com/smartalock/wireguard-lwip
 
 Los paquetes empleados y sus huellas estan en BUILD.md. La imagen oficial de
 herramientas utilizada es devkitpro/devkita64. No se modificaron las bibliotecas
 precompiladas. Sus licencias son independientes de la licencia MIT del codigo
 original y se conservan al redistribuir o volver a compilar el programa.
 
-La APK y sus bibliotecas propietarias no se distribuyen en este paquete. El
-extractor obtiene parametros de configuracion de la copia proporcionada por el
-usuario; no incluye claves de cuentas ni permite omitir permisos del servidor.
 
+La APK y sus bibliotecas propietarias quedan fuera de esta distribución.
+La conexión al catálogo requiere una configuración autorizada del servicio
+que cada usuario guarda en su microSD.
+
+Las miniaturas de Cinemeta y Metahub se solicitan en tiempo de ejecución.
+TMDB es opcional. La procedencia y licencia de su logotipo figuran en
+[licenses/tmdb-logo.txt](licenses/tmdb-logo.txt).
 
 Interfaz 0.3: SDL2_ttf (https://github.com/libsdl-org/SDL_ttf) y DejaVu Sans.
 El aviso de la fuente se incluye en licenses/DejaVu-font.txt. El programa de

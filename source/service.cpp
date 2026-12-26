@@ -3,7 +3,11 @@
 #include "ranger_codec.hpp"
 #include "trace.hpp"
 #include "installation.hpp"
+#include "tmdb.hpp"
 #include <curl/curl.h>
+#ifdef __SWITCH__
+#include "vpn.hpp"
+#endif
 #define JSON_NOEXCEPTION 1
 #include "json.hpp"
 #include <fstream>
@@ -46,10 +50,24 @@ static bool request(const std::string& url,const std::string* post,const Json& c
     if(!valid_source(url)||(url.rfind("https://",0)!=0&&!(resolver&&url.rfind("http://",0)==0))){error="El adaptador requiere HTTPS valido.";return false;}
     if(resolver)trace(url.rfind("https://",0)==0?"ranger:transport_https":"ranger:transport_http");
     CURL* curl=curl_easy_init();if(!curl){error="No se pudo iniciar HTTP.";return false;}
+#ifdef __SWITCH__
+    if(const char* failure=vpn_error()){curl_easy_cleanup(curl);error=failure;return false;}
+    if(const char* proxy=vpn_proxy()){
+        curl_easy_setopt(curl,CURLOPT_PROXY,proxy);
+        curl_easy_setopt(curl,CURLOPT_NOPROXY,"");
+        curl_easy_setopt(curl,CURLOPT_HTTPPROXYTUNNEL,1L);
+    }
+#endif
     Buffer response;curl_slist* headers=nullptr;
     curl_easy_setopt(curl,CURLOPT_URL,url.c_str());
     curl_easy_setopt(curl,CURLOPT_ACCEPT_ENCODING,"");
     curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,10L);curl_easy_setopt(curl,CURLOPT_TIMEOUT,25L);
+#ifdef __SWITCH__
+    if(vpn_proxy()){
+        curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,25L);
+        curl_easy_setopt(curl,CURLOPT_TIMEOUT,40L);
+    }
+#endif
     curl_easy_setopt(curl,CURLOPT_SSL_VERIFYPEER,1L);curl_easy_setopt(curl,CURLOPT_SSL_VERIFYHOST,2L);
     // Never forward sign-in requests or credentials to a redirected host.
     curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,post||!follow_get?0L:1L);
@@ -86,6 +104,10 @@ static bool request(const std::string& url,const std::string* post,const Json& c
     }
     if(headers)curl_easy_setopt(curl,CURLOPT_HTTPHEADER,headers);
     const CURLcode rc=curl_easy_perform(curl);long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
+#ifdef __SWITCH__
+    long proxy_status=0;
+    if(vpn_proxy())curl_easy_getinfo(curl,CURLINFO_HTTP_CONNECTCODE,&proxy_status);
+#endif
     if(!ranger_id.empty()){
         // Structural diagnostics only: never URLs, headers, identifiers or response text.
         const auto first=response.data.find_first_not_of(" \r\n\t");
@@ -97,6 +119,9 @@ static bool request(const std::string& url,const std::string* post,const Json& c
         trace(stage);
     }
     curl_slist_free_all(headers);curl_easy_cleanup(curl);
+#ifdef __SWITCH__
+    if(proxy_status==502){error="VPN WireGuard: fallo el tunel o el destino. Revisa diagnostico.log.";return false;}
+#endif
     if(rc!=CURLE_OK){error=response.too_large?"Respuesta demasiado grande.":std::string("Conexion: ")+curl_easy_strerror(rc);return false;}
     if(status!=200){error="Servidor respondio HTTP "+std::to_string(status);return false;}
     body=std::move(response.data);return true;
@@ -442,6 +467,25 @@ static void artwork(const Json& item,Entry& e){
         const auto u=text(poster,"fileUrl");if(valid_source(u)&&(u.rfind("http://",0)==0||u.rfind("https://",0)==0)){e.artwork=u;break;}
     }
     e.artwork_cache=artwork_key(e.artwork);e.description=clean_description(text(item,"description",text(item,"descriptionCompt")));
+    for(const char* key:{"originalTitle","originalName","englishName","alias"}){
+        auto value=text(item,key);
+        if(!value.empty()&&value!=e.title&&value.size()<=512){
+            e.original_title=std::move(value);break;
+        }
+    }
+    for(const char* key:{"imdbId","imdb_id"}){
+        auto id=text(item,key);
+        if(valid_imdb_id(id)){e.imdb_id=std::move(id);break;}
+    }
+    for(const char* key:{"releaseYear","year","releaseDate"}) {
+        const auto field=item.find(key);
+        if(field==item.end())continue;
+        const std::string value=field->is_number_integer()?field->dump():text(item,key);
+        if(value.size()>=4&&(value.size()==4||value[4]=='-')&&
+           value.substr(0,4).find_first_not_of("0123456789")==std::string::npos&&value[0]!='0'){
+            e.release_year=value.substr(0,4);break;
+        }
+    }
 }
 BrowseResult service_root(const std::shared_ptr<ServiceSession>& s) {
     BrowseResult out;if(!s){out.status="Pulsa Y para activar el dispositivo.";return out;}
@@ -607,8 +651,10 @@ static BrowseResult vod_list(const std::shared_ptr<ServiceSession>& s,const Entr
     const auto list=data.find("assetList");if(list==data.end()||!list->is_array()){
         out.status="Catalogo VOD: respuesta sin titulos reconocidos.";return out;}
     append_assets(*list,out.catalog,e.column_id,e.program_type);
+    out.catalog.vod_page=true;
     const size_t usable=out.catalog.entries.size();
-    char stage[128];std::snprintf(stage,sizeof(stage),"vod:list page=%d received=%zu usable=%zu omitted=%zu",e.page,list->size(),usable,out.catalog.warnings.size());trace(stage);
+    const auto covers=std::count_if(out.catalog.entries.begin(),out.catalog.entries.end(),[](const Entry& entry){return !entry.artwork.empty();});
+    char stage[160];std::snprintf(stage,sizeof(stage),"vod:list page=%d received=%zu usable=%zu omitted=%zu covers=%zu",e.page,list->size(),usable,out.catalog.warnings.size(),static_cast<size_t>(covers));trace(stage);
     if(usable&&more_pages(data,e.page,list->size(),24,"assetListTotalSize")){Entry next=e;next.kind=EntryKind::VodPage;next.title="Mas titulos >";next.page=e.page+1;
         out.catalog.entries.push_back(std::move(next));}
     out.ok=true;
@@ -652,6 +698,9 @@ BrowseResult service_browse(const std::shared_ptr<ServiceSession>& s,const Entry
         Entry video;video.kind=EntryKind::Episode;video.content_id=id;video.column_id=e.column_id;
         artwork(*asset,video);if(video.artwork.empty()){video.artwork=e.artwork;video.artwork_cache=e.artwork_cache;}
         video.program_type=e.program_type;video.series_id=e.program_type=="0"?e.content_id:"";
+        video.show=title(*asset);if(video.release_year.empty())video.release_year=e.release_year;
+        if(video.original_title.empty())video.original_title=e.original_title;
+        if(video.imdb_id.empty())video.imdb_id=e.imdb_id;
         video.title=e.program_type=="0"?"Episodio "+text(item,"seriesNumber","?")+" - "+title(item):"Reproducir: "+title(*asset);
         out.catalog.entries.push_back(std::move(video));if(out.catalog.entries.size()>=10000)break;
     }

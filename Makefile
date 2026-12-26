@@ -20,8 +20,17 @@ CXXFLAGS := -std=c++17 -O2 -g -Wall -Wextra -fno-rtti -fno-exceptions $(ARCH) \
     $(shell $(PKG_CONFIG) --cflags $(PKGS))
 LDFLAGS := $(ARCH) -specs=$(DEVKITPRO)/libnx/switch.specs \
     -L$(DEVKITPRO)/libnx/lib -Wl,-Map,$(TARGET).map
-LIBS := $(shell $(PKG_CONFIG) --static --libs $(PKGS)) -lpng16 -ljpeg -lwebp -lnx
-OBJECTS := build/main.o build/catalog.o build/player.o build/codec.o build/ranger_codec.o build/service.o build/view.o build/artwork.o build/trace.o
+LIBS := $(shell $(PKG_CONFIG) --static --libs $(PKGS)) -lpng16 -ljpeg -lwebp -lmbedcrypto -lnx
+OBJECTS := build/main.o build/catalog.o build/player.o build/codec.o build/ranger_codec.o build/service.o build/view.o build/artwork.o build/tmdb.o build/trace.o
+LWIP := third_party/lwip
+WIREGUARD := third_party/wireguard-lwip/src
+VPN_CPP := $(wildcard source/vpn/*.cpp)
+VPN_C := $(filter-out $(LWIP)/src/api/netdb.c,$(wildcard source/vpn/*.c $(LWIP)/src/core/*.c $(LWIP)/src/core/ipv4/*.c \
+    $(LWIP)/src/api/*.c $(LWIP)/port/*.c $(WIREGUARD)/*.c $(WIREGUARD)/crypto/refc/*.c))
+VPN_OBJECTS := $(patsubst %.cpp,build/%.o,$(VPN_CPP)) $(patsubst %.c,build/%.o,$(VPN_C))
+VPN_INCLUDES := -Isource/vpn -I$(LWIP)/src/include -I$(LWIP)/port/include -I$(WIREGUARD)
+OBJECTS += $(VPN_OBJECTS)
+LDFLAGS += -Wl,--wrap=socket,--wrap=connect,--wrap=getaddrinfo,--wrap=gethostbyaddr,--wrap=sendto
 NROFLAGS := --nacp=$(TARGET).nacp --icon=icon.jpg
 .DEFAULT_GOAL := all
 .PHONY: all clean
@@ -33,6 +42,12 @@ $(TARGET).elf: $(OBJECTS)
 build/%.o: source/%.cpp include/catalog.hpp include/player.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+build/source/vpn/%.o: source/vpn/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -std=gnu++17 -MMD -MP -c $< -o $@
+build/%.o: %.c
+	@mkdir -p $(@D)
+	$(CC) -std=gnu11 -O2 -g $(ARCH) -D__SWITCH__ -I$(DEVKITPRO)/libnx/include $(VPN_INCLUDES) -MMD -MP -c $< -o $@
 clean:
 	rm -rf build $(TARGET).nro $(TARGET).nacp $(TARGET).elf $(TARGET).map
 -include $(OBJECTS:.o=.d)

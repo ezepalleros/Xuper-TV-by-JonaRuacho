@@ -1,0 +1,6 @@
+TMDB logo by Travis Bell, rendered as PNG for Nintendo Switch.
+Source: https://www.themoviedb.org/assets/2/v4/logos/v2/blue_square_2-d537fb228cf3ded904ef09b136fe3fec72548ebc1fea3fbbd1ad9e36364db38b.svg
+Attribution: https://www.themoviedb.org/about/logos-attribution
+Asset attribution and CC BY-SA 4.0: https://commons.wikimedia.org/wiki/File:Tmdb.new.logo.svg
+License text: https://creativecommons.org/licenses/by-sa/4.0/
+This product uses the TMDB API but is not endorsed or certified by TMDB.

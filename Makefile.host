@@ -4,7 +4,7 @@ MBEDTLS_CFLAGS ?=
 MBEDTLS_LIBS ?= -lmbedcrypto
 CURL_CFLAGS ?=
 CURL_LIBS ?= -lcurl
-.PHONY: test test-service test-ranger test-state player clean
+.PHONY: test test-service test-ranger test-state test-vpn-profile test-tmdb player clean
 test:
 	@mkdir -p build-host
 	$(CXX) $(CXXFLAGS) source/catalog.cpp tests/catalog_test.cpp -o build-host/catalog_test
@@ -17,12 +17,12 @@ test-ranger:
 	./build-host/ranger_codec_test
 test-service:
 	@mkdir -p build-host
-	$(CXX) $(CXXFLAGS) $(MBEDTLS_CFLAGS) $(CURL_CFLAGS) source/catalog.cpp source/codec.cpp source/ranger_codec.cpp source/service.cpp source/trace.cpp tests/service_probe.cpp $(MBEDTLS_LIBS) $(CURL_LIBS) -o build-host/service_probe
+	$(CXX) $(CXXFLAGS) $(MBEDTLS_CFLAGS) $(CURL_CFLAGS) source/catalog.cpp source/codec.cpp source/ranger_codec.cpp source/service.cpp source/tmdb.cpp source/trace.cpp tests/service_probe.cpp $(MBEDTLS_LIBS) $(CURL_LIBS) -o build-host/service_probe
 	python tests/test_service.py build-host/service_probe
 	python tests/test_ranger_service.py build-host/service_probe
 player:
 	@mkdir -p build-host
-	$(CXX) $(CXXFLAGS) $(MBEDTLS_CFLAGS) $(CURL_CFLAGS) source/main.cpp source/catalog.cpp source/player.cpp source/view.cpp source/trace.cpp source/codec.cpp source/ranger_codec.cpp source/service.cpp source/artwork.cpp \
+	$(CXX) $(CXXFLAGS) $(MBEDTLS_CFLAGS) $(CURL_CFLAGS) source/main.cpp source/catalog.cpp source/player.cpp source/view.cpp source/trace.cpp source/codec.cpp source/ranger_codec.cpp source/service.cpp source/artwork.cpp source/tmdb.cpp \
 	    $$(pkg-config --cflags --libs sdl2 SDL2_ttf mpv) $(MBEDTLS_LIBS) $(CURL_LIBS) -lpng16 -ljpeg -lwebp -pthread -o build-host/xuperswitch
 clean:
 	rm -rf build-host
@@ -46,3 +46,13 @@ test-installation:
 	@mkdir -p build-host
 	$(CXX) $(CXXFLAGS) tests/installation_test.cpp -o build-host/installation_test
 	./build-host/installation_test
+
+test-vpn-profile:
+	@mkdir -p build-host
+	$(CXX) $(CXXFLAGS) -Isource/vpn source/vpn/profile.cpp tests/vpn_profile_test.cpp $(VPN_PROFILE_LIBS) -o build-host/vpn_profile_test
+	./build-host/vpn_profile_test build-host/vpn-profile-fixture.conf
+
+test-tmdb:
+	@mkdir -p build-host
+	$(CXX) $(CXXFLAGS) source/catalog.cpp source/tmdb.cpp tests/tmdb_test.cpp -o build-host/tmdb_test
+	./build-host/tmdb_test

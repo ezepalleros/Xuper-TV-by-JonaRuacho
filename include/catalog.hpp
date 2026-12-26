@@ -21,8 +21,10 @@ struct Entry {
     std::string display_title{},badge{}; // UI only, never persisted
     std::string group{};           // home screen row this entry belongs to (UI only)
     double progress=-1;            // 0..1 watched, -1 unknown (UI only)
+    std::string release_year{};
+    std::string original_title{},imdb_id{};
 };
-struct Catalog { std::vector<Entry> entries; std::vector<std::string> warnings; std::string title{},description{},artwork{},artwork_cache{}; };
+struct Catalog { std::vector<Entry> entries; std::vector<std::string> warnings; std::string title{},description{},artwork{},artwork_cache{}; bool vod_page=false; };
 std::string artwork_key(const std::string& url);
 std::string search_key(const std::string& text);
 // Only explicit HTTP(S) sources or absolute SD card paths are accepted.

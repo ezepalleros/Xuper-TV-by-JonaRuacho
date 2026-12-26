@@ -13,6 +13,7 @@
 #include <unordered_map>
 #ifdef __SWITCH__
 #include <switch.h>
+#include "vpn.hpp"
 #endif
 namespace xs {
 static void update(void* p){static_cast<std::atomic<bool>*>(p)->store(true);}
@@ -51,6 +52,10 @@ static std::string subtitle_utf8(std::string data){
 }
 std::string play(const std::string& source,SDL_Renderer* renderer,const std::vector<std::pair<std::string,std::string>>& headers,const PlaybackOptions& options,PlaybackOutcome* outcome) {
     if(!renderer||!valid_source(source))return "Origen o pantalla no admitidos.";
+#ifdef __SWITCH__
+    const bool remote=source.rfind("http://",0)==0||source.rfind("https://",0)==0;
+    if(remote&&vpn_error())return vpn_error();
+#endif
     trace("play:begin");
     mpv_handle* mpv=mpv_create();mpv_render_context* context=nullptr;SDL_Texture* texture=nullptr;
     void* pixels=nullptr;std::atomic<bool> dirty{true};std::string error;bool subtitle_written=false;
@@ -80,9 +85,11 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
         trace("play:return_to_menu");
     };
     if(!mpv){cleanup();return "No se pudo iniciar libmpv.";}
-    auto option=[&](const char* name,const char* value){int rc=mpv_set_option_string(mpv,name,value);
+    auto option=[&](const char* name,const char* value,bool optional=false){int rc=mpv_set_option_string(mpv,name,value);
+        if(optional&&rc==MPV_ERROR_OPTION_NOT_FOUND){trace("play:scripting_unavailable");return;}
         if(rc<0&&error.empty())error=std::string(name)+": "+mpv_error_string(rc);};
-    option("config","no");option("load-scripts","no");option("terminal","no");
+    // Switch builds without scripting do not register this option.
+    option("config","no");option("load-scripts","no",true);option("terminal","no");
     option("vo","libmpv");option("hwdec","no");
     option("osd-level","0");option("sub-visibility","yes");
     option("sub-auto","no");option("audio-pitch-correction","yes");
@@ -102,6 +109,12 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
     tuning("reconnect-on-network-error","yes");
     tuning("sub-codepage","utf-8");                // subtitles are converted to UTF-8 before loading
 #ifdef __SWITCH__
+    if(remote){
+        if(const char* proxy=vpn_proxy()){
+            option("http-proxy",proxy);
+            option("network-timeout","30");
+        }
+    }
     option("ao","hos");option("sub-fonts-dir","sdmc:/switch/xuperswitch");option("sub-font","DejaVu Sans");const char* ca="sdmc:/switch/xuperswitch/cacert.pem";
     if(std::ifstream(ca).good())option("tls-ca-file",ca);
 #elif defined(XUPERSWITCH_TEST)
@@ -122,7 +135,7 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
         const int result=mpv_set_option(mpv,"http-header-fields",MPV_FORMAT_NODE,&node);
         if(result<0){cleanup();return "No se pudieron configurar las cabeceras de video.";}
     }
-    if(!error.empty()){cleanup();return error;}
+    if(!error.empty()){trace(("play:option_error "+error).c_str());cleanup();return error;}
     int rc=mpv_initialize(mpv);
         if(rc<0){error=mpv_error_string(rc);cleanup();return error;}
     trace("play:mpv_initialized");
