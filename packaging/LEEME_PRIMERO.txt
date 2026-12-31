@@ -1,16 +1,16 @@
-XuperTV NX 0.14.3 - Instalacion para Nintendo Switch
+XuperTV NX 0.15.0 - Instalacion para Nintendo Switch
 
 1. Descomprime el ZIP. Copia la carpeta switch completa a la raiz de la SD.
 2. Abre hbmenu con memoria completa: manten R al iniciar un juego.
-3. Abre XuperSwitch. El catalogo se carga automaticamente.
+3. Abre XuperSwitch y elige un perfil para cargar el catalogo.
 
-
-SERVICIO: coloca tu service.json autorizado junto al NRO. Si tienes una
-plantilla autorizada para una instalacion nueva, guardala como
-service.template.json junto al NRO. La app generara la identidad local.
+SERVICIO: agrega una configuracion autorizada junto al NRO. Con una plantilla
+autorizada service.template.json, la app genera service.json al iniciar.
 
 ACTUALIZAR: reemplaza los archivos incluidos en este ZIP. No borres service.json,
-device_state.json, playback_state.json, library_state.json ni sus copias .bak.
+device_state.json, playback_state.json, library_state.json, profiles.json,
+archivos profile-*-playback_state.json o profile-*-library_state.json,
+ni sus copias .bak.
 El paquete no contiene esos archivos personales y no los sobrescribe.
 
 VPN OBLIGATORIA: copia tu perfil WireGuard como proton.conf junto al NRO.
@@ -20,12 +20,11 @@ TMDB es opcional. Guarda tu API Read Access Token como texto en el archivo
 tmdb.token, junto al NRO. Copia tambien tmdb-logo.png del ZIP y reinicia la app.
 TMDB se usa como respaldo para caratulas de peliculas y series.
 
-Favoritos: selecciona un canal y presiona el stick derecho (R3), o toca Favorito.
+Favoritos: L3 guarda canales, peliculas y series. R3 amplia los resultados de Buscar.
 X busca canales/peliculas/series. Y Inicio. B volver. A abrir. L/R pagina.
 Menos abre Recientes. En video: A pausa; X/+ opciones; B salir del video.
 
-Codigo: https://github.com/ohquebacan/Xuper-TV-by-JonaRuacho
+Codigo: https://github.com/ezepalleros/Xuper-TV-by-JonaRuacho
 Basado en el proyecto original de Jona Ruacho (licencia MIT).
-La interfaz 0.14 y el arranque 0.14.1 necesitan validacion en Switch.
-La 0.14.3 corrige la lentitud progresiva al ver series (validado en Switch).
-La 0.14.3 corrige subtitulos, agrega Recientes y quita el apartado de apoyo.
+ACTUALIZAR DESDE LA APP: Ajustes > Buscar actualizaciones. Confirma la descarga
+del NRO y vuelve a abrir la app. El NRO anterior queda como xuperswitch.nro.bak.

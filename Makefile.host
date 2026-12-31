@@ -4,13 +4,17 @@ MBEDTLS_CFLAGS ?=
 MBEDTLS_LIBS ?= -lmbedcrypto
 CURL_CFLAGS ?=
 CURL_LIBS ?= -lcurl
-.PHONY: test test-service test-ranger test-state test-vpn-profile test-tmdb player clean
+.PHONY: test test-service test-ranger test-state test-vpn-profile test-tmdb test-update player clean
 test:
 	@mkdir -p build-host
 	$(CXX) $(CXXFLAGS) source/catalog.cpp tests/catalog_test.cpp -o build-host/catalog_test
 	./build-host/catalog_test
 	$(CXX) $(CXXFLAGS) $(MBEDTLS_CFLAGS) source/codec.cpp tests/codec_test.cpp $(MBEDTLS_LIBS) -o build-host/codec_test
 	./build-host/codec_test
+test-update:
+	@mkdir -p build-host
+	$(CXX) $(CXXFLAGS) source/update.cpp tests/update_test.cpp -o build-host/update_test
+	./build-host/update_test
 test-ranger:
 	@mkdir -p build-host
 	$(CXX) $(CXXFLAGS) $(MBEDTLS_CFLAGS) source/ranger_codec.cpp tests/ranger_codec_test.cpp $(MBEDTLS_LIBS) -o build-host/ranger_codec_test
@@ -31,6 +35,12 @@ test-state:
 	@mkdir -p build-host
 	$(CXX) $(CXXFLAGS) tests/playback_state_test.cpp -o build-host/playback_state_test
 	./build-host/playback_state_test
+
+.PHONY: test-profiles
+test-profiles:
+	@mkdir -p build-host
+	$(CXX) $(CXXFLAGS) source/catalog.cpp tests/profiles_test.cpp -o build-host/profiles_test
+	./build-host/profiles_test
 
 test-errors:
 	@mkdir -p build-host

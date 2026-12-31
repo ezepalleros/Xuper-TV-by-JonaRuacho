@@ -3,6 +3,7 @@
 /private/
 /analysis/
 /artwork/
+/avatars/
 /switch/
 /recovered/
 /work/
@@ -22,6 +23,9 @@ service*.json
 device_state.json
 playback_state.json
 library_state.json
+profiles.json
+profile-*-playback_state.json
+profile-*-library_state.json
 subtitle_cache.srt
 proton.conf
 tmdb.token

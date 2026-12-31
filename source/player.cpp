@@ -1,10 +1,12 @@
 #include "player.hpp"
+#include "playback_preferences.hpp"
 #include "catalog.hpp"
 #include "trace.hpp"
 #include "playback_error.hpp"
 #include <mpv/client.h>
 #include <mpv/render.h>
 #include <atomic>
+#include <thread>
 #include <cstdlib>
 #include <fstream>
 #include <algorithm>
@@ -52,8 +54,8 @@ static std::string subtitle_utf8(std::string data){
 }
 std::string play(const std::string& source,SDL_Renderer* renderer,const std::vector<std::pair<std::string,std::string>>& headers,const PlaybackOptions& options,PlaybackOutcome* outcome) {
     if(!renderer||!valid_source(source))return "Origen o pantalla no admitidos.";
-#ifdef __SWITCH__
     const bool remote=source.rfind("http://",0)==0||source.rfind("https://",0)==0;
+#ifdef __SWITCH__
     if(remote&&vpn_error())return vpn_error();
 #endif
     trace("play:begin");
@@ -91,10 +93,20 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
     // Switch builds without scripting do not register this option.
     option("config","no");option("load-scripts","no",true);option("terminal","no");
     option("vo","libmpv");option("hwdec","no");
-    option("osd-level","0");option("sub-visibility","yes");
+    option("osd-level","0");option("sub-visibility",options.subtitle_default=="off"?"no":"yes");
+    if(!options.subtitle_default.empty())option("sid","no");
     option("sub-auto","no");option("audio-pitch-correction","yes");
     option("speed",std::to_string(options.speed).c_str());option("volume",std::to_string(options.volume).c_str());
     option("pause",options.paused?"yes":"no");
+    const bool resuming=std::isfinite(options.start)&&options.start>0&&options.start<86400;
+    const bool fast_resume=resuming&&remote;
+    if(resuming){
+        option("start",std::to_string(options.start).c_str());
+        if(fast_resume)option("hr-seek","no");
+    }
+    if(options.audio_language=="es")option("alang","spa,es");
+    if(options.audio_language=="pt")option("alang","por,pt");
+    if(options.audio_language=="en")option("alang","eng,en");
     option("network-timeout","15");option("tls-verify","yes");option("demuxer-max-bytes","33554432");
     // Performance tuning for the Switch CPU (software decode + software render).
     // Failures are ignored on purpose: a missing tuning option must not block playback.
@@ -151,6 +163,7 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
     texture=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ABGR8888,SDL_TEXTUREACCESS_STREAMING,width,height);
     if(!pixels||!texture){error="No se pudo crear el buffer de video.";cleanup();return error;}
     SDL_SetTextureBlendMode(texture,SDL_BLENDMODE_NONE);
+    const auto load_started=SDL_GetTicks();
     const char* load[]={"loadfile",source.c_str(),nullptr};rc=mpv_command(mpv,load);
     if(rc<0){error=mpv_error_string(rc);cleanup();return error;}
     trace("play:file_requested");
@@ -159,15 +172,21 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
     PadState pad;padConfigureInput(1,HidNpadStyleSet_NpadStandard);padInitializeDefault(&pad);padUpdate(&pad);
 #endif
     bool running=true,paused=false,first_frame=true,menu=false,loaded=false;
-    int page=0,selection=0,aspect=0;double pending_start=options.start;
+    int page=0,selection=0,aspect=0;
+    bool playback_started=false;
     int64_t external_id=-1,external_index=-1;
     const std::vector<double> speeds{0.5,0.75,1,1.25,1.5,1.75,2};
     const std::vector<std::string> ratios{"Original","16:9","4:3","Rellenar"};
     PlaybackOutcome result;bool auto_next=options.auto_next;std::string notice,media_hint;
-    result.subtitle_language=options.preferred_subtitle;
-    // Re-apply the service subtitle chosen in the previous episode once video is on screen.
+    // Re-apply a service subtitle after reloading the same video.
     long pending_subtitle=-1;
     for(size_t i=0;i<options.subtitles.size();++i)if(!options.preferred_subtitle.empty()&&options.subtitles[i]==options.preferred_subtitle){pending_subtitle=static_cast<long>(i);break;}
+    std::thread subtitle_worker;
+    std::atomic<bool> subtitle_ready{false},subtitle_cancel{false};
+    size_t downloading_subtitle=0;
+    bool subtitle_ok=false;
+    std::string downloaded_subtitle,subtitle_error;
+    const auto cancel_subtitle=[&]{pending_subtitle=-1;subtitle_cancel=true;};
     Uint32 visible_until=SDL_GetTicks()+5000,last_draw=0,last_health=0,last_reload=options.last_auto_reload;
     int drift_seconds=0,stall_seconds=0,reloads=options.auto_reloads;
     auto property=[&](const char* name){double value=0;mpv_get_property(mpv,name,MPV_FORMAT_DOUBLE,&value);return value;};
@@ -181,36 +200,64 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
     auto toggle_pause=[&]{int value=!flag("pause");
         if(mpv_set_property(mpv,"pause",MPV_FORMAT_FLAG,&value)<0)notice="No se pudo pausar.";
         show();};
-    struct Track {int64_t id;std::string type,label;bool selected;};
+    struct Track {int64_t id;std::string type,label;bool selected;std::string language,title;};
     auto tracks=[&]{std::vector<Track> rows;mpv_node node{};
         if(mpv_get_property(mpv,"track-list",MPV_FORMAT_NODE,&node)>=0){
             if(node.format==MPV_FORMAT_NODE_ARRAY)for(int i=0;i<node.u.list->num;++i){const auto& n=node.u.list->values[i];
         if(n.format!=MPV_FORMAT_NODE_MAP)continue;
-                Track t{0,"","",false};std::string lang,title,codec;
+                Track t{};std::string codec;
                 for(int j=0;j<n.u.list->num;++j){const std::string key=n.u.list->keys[j];const auto& v=n.u.list->values[j];
                     if(key=="id"&&v.format==MPV_FORMAT_INT64)t.id=v.u.int64;
                     if(key=="selected"&&v.format==MPV_FORMAT_FLAG)t.selected=v.u.flag;
                     if(v.format==MPV_FORMAT_STRING){const std::string value=v.u.string;
                         if(key=="type")t.type=value;
-        if(key=="lang")lang=value;
-        if(key=="title")title=value;
+        if(key=="lang")t.language=value;
+        if(key=="title")t.title=value;
         if(key=="codec")codec=value;}
                 }
-                t.label=(lang.empty()?"Pista "+std::to_string(t.id):lang)+(title.empty()?"":" - "+title)+(codec.empty()?"":" ["+codec+"]");
+                t.label=(t.language.empty()?"Pista "+std::to_string(t.id):t.language)+(t.title.empty()?"":" - "+t.title)+(codec.empty()?"":" ["+codec+"]");
                 if(t.label.size()>120)t.label.resize(120);
                 rows.push_back(std::move(t));
             }
             mpv_free_node_contents(&node);
         }return rows;};
     auto cycle_track=[&](const std::string& type){auto rows=tracks();std::vector<Track> choices;
-        if(type=="sub")choices.push_back({-1,"sub","Desactivados",!flag("sub-visibility")});
+        if(type=="sub")choices.push_back({-1,"sub","Desactivados",std::none_of(rows.begin(),rows.end(),[](const auto& t){return t.type=="sub"&&t.selected;}),{},{}});
         for(const auto& t:rows)if(t.type==type)choices.push_back(t);
         if(choices.empty()){notice="No hay pistas alternativas en este video.";show();return;}
         size_t selected=0;for(size_t i=0;i<choices.size();++i)if(choices[i].selected)selected=i;
         const auto& next=choices[(selected+1)%choices.size()];
         mpv_set_property_string(mpv,type=="audio"?"aid":"sid",next.id<0?"no":std::to_string(next.id).c_str());
-        if(type=="sub"){int on=next.id>=0;mpv_set_property(mpv,"sub-visibility",MPV_FORMAT_FLAG,&on);}
+        if(type=="sub"){int on=next.id>=0;mpv_set_property(mpv,"sub-visibility",MPV_FORMAT_FLAG,&on);
+            cancel_subtitle();
+            if(next.id==external_id&&external_index>=0)result.subtitle_language=options.subtitles[static_cast<size_t>(external_index)];
+            else result.subtitle_language.clear();}
         notice=next.label;show();};
+    auto select_default_languages=[&]{
+        if(options.audio_language.empty()&&(options.subtitle_default.empty()||options.subtitle_default=="off"))return;
+        int audio_score=0,sub_score=0;
+        int64_t audio_track=-1,sub_track=-1;
+        bool audio_selected=false;
+        for(const auto& track:tracks()){
+            if(track.id<=0)continue;
+            if(track.type=="audio"){
+                const int score=language_score(options.audio_language,track.language,track.title);
+                if(score>audio_score||(score>0&&score==audio_score&&track.selected)){
+                    audio_score=score;audio_track=track.id;audio_selected=track.selected;
+                }
+            }else if(track.type=="sub"){
+                const int score=language_score(options.subtitle_default,track.language,track.title);
+                if(score>sub_score){sub_score=score;sub_track=track.id;}
+            }
+        }
+        if(audio_track>=0&&!audio_selected)mpv_set_property_string(mpv,"aid",std::to_string(audio_track).c_str());
+        if(pending_subtitle>=0||options.subtitle_default.empty()||options.subtitle_default=="off")return;
+        for(size_t i=0;i<options.subtitles.size();++i){
+            const int score=language_score(options.subtitle_default,options.subtitles[i]);
+            if(score>sub_score){sub_score=score;pending_subtitle=static_cast<long>(i);}
+        }
+        if(sub_track>=0)mpv_set_property_string(mpv,"sid",std::to_string(sub_track).c_str());
+    };
     auto cycle_speed=[&](int direction){double speed=property("speed");size_t i=0;for(size_t k=0;k<speeds.size();++k)if(std::abs(speeds[k]-speed)<0.01)i=k;
         set_number("speed",speeds[(i+speeds.size()+direction)%speeds.size()]);show();};
     auto cycle_aspect=[&]{aspect=(aspect+1)%4;set_number("video-aspect-override",aspect==1?16.0/9:aspect==2?4.0/3:-1);
@@ -231,20 +278,13 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
     // Same effect as closing and reopening the episode: new mpv instance, fresh source
     // URL from the service, new connection, resume at the current position.
     auto reload_video=[&](const char* reason){trace(reason);result.next_variant=std::max(0,options.variant);running=false;};
-    // Downloads a service subtitle and hands it to mpv from memory. Writing it to the SD
-    // first and passing an "sdmc:/" path is unreliable inside mpv, so that is only a fallback.
-    auto load_service_subtitle=[&](size_t index)->bool{
+    // The playback thread alone installs subtitles into mpv, after the download finishes.
+    auto install_service_subtitle=[&](size_t index,std::string data)->bool{
         if(index>=options.subtitles.size())return false;
         const std::string& name=options.subtitles[index];int on=1;
         if(external_index==static_cast<int64_t>(index)&&external_id>=0){
             mpv_set_property_string(mpv,"sid",std::to_string(external_id).c_str());mpv_set_property(mpv,"sub-visibility",MPV_FORMAT_FLAG,&on);
             notice="Subtitulo seleccionado: "+name;result.subtitle_language=name;return true;}
-        SDL_SetRenderDrawColor(renderer,10,17,28,255);SDL_RenderClear(renderer);SDL_RenderCopy(renderer,texture,nullptr,nullptr);
-        SDL_Rect loading{20,550,1240,140};SDL_RenderFillRect(renderer,&loading);
-        draw_text(48,580,"Cargando subtitulos...",{238,243,250,255});SDL_RenderPresent(renderer);
-        std::string data,subtitle_error;
-        if(!options.subtitle_loader||!options.subtitle_loader(index,data,subtitle_error)){
-            trace("sub:download_failed");notice=subtitle_error.empty()?"No se pudo descargar el subtitulo.":subtitle_error;return false;}
         data=subtitle_utf8(std::move(data));
         if(data.find_first_not_of(" \t\r\n")==std::string::npos){trace("sub:empty");notice="El subtitulo llego vacio.";return false;}
         if(external_id>=0){command("sub-remove",std::to_string(external_id));external_id=-1;external_index=-1;}
@@ -332,13 +372,16 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
                     case 18:running=false;break;
                     case 19:mpv_set_property_string(mpv,"aid",std::to_string(row.value).c_str());notice="Audio seleccionado";page=0;selection=1;break;
                     case 20:{mpv_set_property_string(mpv,"sid",row.value<0?"no":std::to_string(row.value).c_str());int value=row.value>=0;mpv_set_property(mpv,"sub-visibility",MPV_FORMAT_FLAG,&value);
+                        cancel_subtitle();
                         if(row.value!=external_id)result.subtitle_language.clear();
                         notice=row.value<0?"Subtitulos desactivados":"Subtitulos actualizados";page=0;selection=2;break;}
                     case 21:if(row.value!=options.variant){result.next_variant=static_cast<int>(row.value);running=false;}break;
                     case 22:if(row.value!=options.item)request_item(static_cast<int>(row.value));break;
                     case 24:auto_next=!auto_next;break;
                     case 25:if(activate)reload_video("play:manual_reload");break;
-                    case 23:if(load_service_subtitle(static_cast<size_t>(row.value))){page=0;selection=2;}break;
+                    case 23:
+                        cancel_subtitle();pending_subtitle=static_cast<long>(row.value);
+                        page=0;selection=2;break;
 
                 }show();
             }
@@ -356,9 +399,14 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
                     media_hint=hint;trace(("play:classified_error "+hint).c_str());
                 }
             }
-            if(e->event_id==MPV_EVENT_FILE_LOADED){loaded=true;
-        if(pending_start>0&&flag("seekable"))command("seek",std::to_string(pending_start),"absolute+exact");
-                pending_start=0;}
+            if(e->event_id==MPV_EVENT_FILE_LOADED){
+                loaded=true;select_default_languages();
+                trace(("play:file_loaded_ms="+std::to_string(SDL_GetTicks()-load_started)).c_str());
+            }
+            if(e->event_id==MPV_EVENT_PLAYBACK_RESTART&&!playback_started){
+                playback_started=true;
+                if(fast_resume)mpv_set_property_string(mpv,"hr-seek","default");
+            }
             if(e->event_id==MPV_EVENT_END_FILE){trace("play:end_file");auto* end=static_cast<mpv_event_end_file*>(e->data);
                 if(end&&end->reason==MPV_END_FILE_REASON_ERROR){
                     error=media_hint.empty()?mpv_error_string(end->error):"No se pudo abrir el video: "+media_hint;
@@ -367,7 +415,30 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
                 result.ended=end&&end->reason==MPV_END_FILE_REASON_EOF;running=false;}
         }
         if(!running)break;
-        if(pending_subtitle>=0&&!first_frame){const size_t index=static_cast<size_t>(pending_subtitle);pending_subtitle=-1;load_service_subtitle(index);show();}
+        if(subtitle_worker.joinable()&&subtitle_ready.load()){
+            subtitle_worker.join();
+            if(!subtitle_cancel.load()){
+                if(subtitle_ok)install_service_subtitle(downloading_subtitle,std::move(downloaded_subtitle));
+                else{trace("sub:download_failed");notice=subtitle_error.empty()?"No se pudo descargar el subtitulo.":subtitle_error;}
+                show();
+            }
+        }
+        if(pending_subtitle>=0&&!first_frame&&!subtitle_worker.joinable()){
+            const auto index=static_cast<size_t>(pending_subtitle);
+            pending_subtitle=-1;
+            if(external_index==static_cast<int64_t>(index)&&external_id>=0){
+                install_service_subtitle(index,{});
+            }else if(options.subtitle_loader){
+                downloading_subtitle=index;subtitle_ready=false;subtitle_cancel=false;
+                downloaded_subtitle.clear();subtitle_error.clear();
+                notice="Cargando subtitulos...";
+                subtitle_worker=std::thread([&]{
+                    subtitle_ok=options.subtitle_loader(downloading_subtitle,downloaded_subtitle,subtitle_error,&subtitle_cancel);
+                    subtitle_ready=true;
+                });
+            }
+            show();
+        }
         // Playback health watchdog. If the video drifts behind the audio or keeps
         // stalling on the network, recover automatically instead of making the user
         // close and reopen the episode.
@@ -402,11 +473,19 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
             rc=mpv_render_context_render(context,frame);
         if(rc<0){error=mpv_error_string(rc);break;}
             if(SDL_UpdateTexture(texture,nullptr,pixels,static_cast<int>(stride))<0){error=SDL_GetError();break;}
-            if(first_frame&&loaded){trace("play:first_frame");first_frame=false;}
+            if(first_frame&&loaded){
+                trace(("play:first_frame_ms="+std::to_string(SDL_GetTicks()-load_started)).c_str());first_frame=false;
+            }
         }
         const Uint32 now=SDL_GetTicks();paused=flag("pause");
-        if(fresh||now-last_draw>=100){last_draw=now;SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);SDL_RenderCopy(renderer,texture,nullptr,nullptr);
-            if(options.font&&(menu||paused||now<visible_until)){
+        if(fresh||now-last_draw>=100){last_draw=now;SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);
+            if(!first_frame)SDL_RenderCopy(renderer,texture,nullptr,nullptr);
+            if(options.font&&first_frame&&!menu){
+                const auto dots=std::string(1+(now/350)%3,'.');
+                draw_text(476,320,std::string(resuming?"Reanudando video":"Cargando video")+dots,{238,243,250,255});
+                draw_text(476,358,"B: volver",{180,192,209,255});
+            }
+            if(options.font&&(menu||(!first_frame&&(paused||now<visible_until)))){
                 SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);SDL_SetRenderDrawColor(renderer,10,17,28,230);
                 SDL_Rect panel{20,menu?35:526,1240,menu?650:175};SDL_RenderFillRect(renderer,&panel);
                 const SDL_Color white{238,243,250,255},cyan{73,219,223,255},muted{180,192,209,255};
@@ -428,10 +507,16 @@ std::string play(const std::string& source,SDL_Renderer* renderer,const std::vec
             }SDL_RenderPresent(renderer);
         }else SDL_Delay(5);
     }
+    subtitle_cancel=true;
+    if(subtitle_worker.joinable())subtitle_worker.join();
     result.auto_next=auto_next;
     // A classified network message can arrive after END_FILE in the same queue drain.
     if(!error.empty()&&!media_hint.empty())error="No se pudo abrir el video: "+media_hint;
-    result.position=property("time-pos");result.duration=property("duration");result.speed=property("speed");result.volume=property("volume");result.paused=flag("pause");
+    if(playback_started||!first_frame){
+        double position=0;
+        if(mpv_get_property(mpv,"time-pos",MPV_FORMAT_DOUBLE,&position)>=0)result.position=position;
+    }
+    result.duration=property("duration");result.speed=property("speed");result.volume=property("volume");result.paused=flag("pause");
     result.audio_delay=property("audio-delay");result.sub_delay=property("sub-delay");result.sub_scale=property("sub-scale");result.aspect=property("video-aspect-override");
     mpv_get_property(mpv,"aid",MPV_FORMAT_INT64,&result.audio);mpv_get_property(mpv,"sid",MPV_FORMAT_INT64,&result.subtitle);
     if(outcome)*outcome=result;

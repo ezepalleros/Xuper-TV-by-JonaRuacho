@@ -43,7 +43,7 @@ static size_t append(char* p,size_t size,size_t count,void* user) {
     if(buffer->data.size()+bytes>16*1024*1024){buffer->too_large=true;return 0;}
     buffer->data.append(p,bytes);return bytes;
 }
-static bool request(const std::string& url,const std::string* post,const Json& config,std::string& body,std::string& error,bool follow_get=true,const std::string& ranger_id="") {
+static bool request(const std::string& url,const std::string* post,const Json& config,std::string& body,std::string& error,bool follow_get=true,const std::string& ranger_id="",const std::atomic<bool>* cancel=nullptr) {
     // Only the API-selected Ranger resolver may explicitly use HTTP. Account
     // requests and subtitles retain HTTPS; resolver redirects remain disabled.
     const bool resolver=!post&&!follow_get&&!ranger_id.empty();
@@ -61,6 +61,14 @@ static bool request(const std::string& url,const std::string* post,const Json& c
     Buffer response;curl_slist* headers=nullptr;
     curl_easy_setopt(curl,CURLOPT_URL,url.c_str());
     curl_easy_setopt(curl,CURLOPT_ACCEPT_ENCODING,"");
+    if(cancel){
+        curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
+        curl_easy_setopt(curl,CURLOPT_NOPROGRESS,0L);
+        curl_easy_setopt(curl,CURLOPT_XFERINFODATA,cancel);
+        curl_easy_setopt(curl,CURLOPT_XFERINFOFUNCTION,+[](void* state,curl_off_t,curl_off_t,curl_off_t,curl_off_t){
+            return static_cast<const std::atomic<bool>*>(state)->load()?1:0;
+        });
+    }
     curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,10L);curl_easy_setopt(curl,CURLOPT_TIMEOUT,25L);
 #ifdef __SWITCH__
     if(vpn_proxy()){
@@ -153,8 +161,10 @@ LoginAttempt service_login(const std::string& path,const std::string& username,c
     std::string encrypted;
     if(!encode_request(payload.dump(),key,encrypted)){out.status="No se pudo codificar la solicitud.";return out;}
     payload.clear();std::fill(prepared.begin(),prepared.end(),'\0');
+#ifndef __SWITCH__
     if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK){out.status="No se pudo iniciar cURL.";return out;}
     struct CurlExit {~CurlExit(){curl_global_cleanup();}} cleanup;
+#endif
     std::string body,error;bool connected=false;
     // Retry a second portal only after a transport/HTTP error. A rejected account
     // is never retried automatically.
@@ -173,7 +183,8 @@ LoginAttempt service_login(const std::string& path,const std::string& username,c
     if(text(response,"returnCode")!="0"){
         std::string code=text(response,"returnCode","desconocido");
         for(char& c:code)if(static_cast<unsigned char>(c)<32)c=' ';
-        out.status=code=="portal200001"?"El servicio indica version fuera de servicio (portal200001).":
+        out.version_rejected=code=="portal200001";
+        out.status=out.version_rejected?"El servicio indica version fuera de servicio (portal200001).":
             "Acceso rechazado por el servicio. Codigo: "+code.substr(0,80);return out;
     }
     auto data=response.find("data");
@@ -192,28 +203,49 @@ LoginAttempt service_login(const std::string& path,const std::string& username,c
     else out.status="Acceso aceptado. Lista cargada; reproduccion pendiente de comprobar.";
     return out;
 }
-struct ServiceSession {Json config;Json common;Json identity;std::string playlist;std::map<int,Catalog> channels;std::vector<int> live_categories;};
+struct VodMetadata {
+    std::string year;
+};
+struct ServiceSession {
+    Json config,common,identity;std::string playlist;std::map<int,Catalog> channels;std::vector<int> live_categories;
+    std::map<std::pair<std::string,std::string>,VodMetadata> vod_metadata;
+    std::map<int,Catalog> vod_categories;
+    std::map<int,Catalog> first_discovery_pages;
+    std::map<std::string,Catalog> title_searches;
+    std::map<std::string,Json> season_details;
+};
 struct CurlScope {
+#ifdef __SWITCH__
+    // The view owns cURL until all Switch workers have joined.
+    const bool ready=true;
+#else
     bool ready=curl_global_init(CURL_GLOBAL_DEFAULT)==CURLE_OK;
     ~CurlScope(){if(ready)curl_global_cleanup();}
+#endif
 };
-static bool api_post(const Json& config,const Json& common,const char* route,Json payload,Json& data,std::string& status) {
+static bool api_post(const Json& config,const Json& common,const char* route,Json payload,Json& data,std::string& status,const std::atomic<bool>* cancel=nullptr,bool* version_rejected=nullptr) {
+        if(version_rejected)*version_rejected=false;
         for(auto it=common.begin();it!=common.end();++it)payload[it.key()]=it.value();
         std::string encoded;if(!encode_request(payload.dump(),text(config,"key_base64"),encoded)){status="No se pudo preparar la solicitud.";return false;}
         std::string body,error;bool connected=false;size_t attempts=0;
         for(const auto& h:config["portal_hosts"]){
+            if(cancel&&cancel->load())break;
             if(!h.is_string()||attempts++>=2)break;
             std::string base=h.get<std::string>();if(base.rfind("https://",0)!=0)base="https://"+base;
             while(!base.empty()&&base.back()=='/')base.pop_back();
-            if(request(base+route,&encoded,config,body,error)){connected=true;break;}
+            if(request(base+route,&encoded,config,body,error,true,"",cancel)){connected=true;break;}
         }
+        if(cancel&&cancel->load()){status="Busqueda cancelada.";return false;}
         if(!connected){status=error.empty()?"Sin servidor configurado.":error;return false;}
         Json response=Json::parse(body,nullptr,false);
         if(!response.is_object()){status="Respuesta del servicio no reconocida.";return false;}
         const std::string code=text(response,"returnCode","desconocido");
         if(code!="0"){
             if(code=="portal100024")status="Restriccion regional del servicio (portal100024).";
-            else if(code=="portal200001")status="El servicio indica version fuera de servicio (portal200001).";
+            else if(code=="portal200001"){
+                if(version_rejected)*version_rejected=true;
+                status="El servicio indica version fuera de servicio (portal200001).";
+            }
             else {std::string safe=code.substr(0,80);for(char& c:safe)if(static_cast<unsigned char>(c)<32)c=' ';
                 status=std::string("Servicio")+": rechazo "+safe;}
             return false;
@@ -260,7 +292,7 @@ static std::string slb_url(std::string base,RangerMode mode,const std::string& e
 }
 static SourceResult resolve_ranger(const std::shared_ptr<ServiceSession>& s,RangerMode mode,
                                   const std::string& code,const std::string& license,
-                                  const std::string& tag,const std::string& cdn_type,const std::string& format="") {
+                                  const std::string& tag,const std::string& cdn_type,const std::string& format,const std::atomic<bool>* cancel) {
     SourceResult out;
     if(code.empty()||code.size()>8192||!header_value(license)){
         out.status="Ranger: fuente sin identificador o licencia valida.";return out;
@@ -271,7 +303,7 @@ static SourceResult resolve_ranger(const std::shared_ptr<ServiceSession>& s,Rang
         {"encMediaSupported",1},{"liveCodeList",Json::array({text(s->common,"portalCode")+"_live"})},
         {"appParams",""},{"pipFlag","0"}});
     Json metadata;
-    if(!api_post(s->config,s->common,"/api/portalCore/v15/getSlbInfo",payload,metadata,out.status))return out;
+    if(!api_post(s->config,s->common,"/api/portalCore/v15/getSlbInfo",payload,metadata,out.status,cancel))return out;
     if(text(metadata,"error_code")!="0"){out.status="Ranger: el servicio rechazo la configuracion CDN.";return out;}
     const auto cdns=metadata.find("cdn_list");
     if(cdns==metadata.end()||!cdns->is_array()){out.status="Ranger: no se recibieron servidores CDN.";return out;}
@@ -306,7 +338,7 @@ static SourceResult resolve_ranger(const std::shared_ptr<ServiceSession>& s,Rang
             const auto id=ranger_request_id(static_cast<uint32_t>(std::strtoull(uid.c_str(),nullptr,10)),
                                             0,static_cast<uint32_t>(std::time(nullptr)),nonce);
             if(id.empty()){out.status="Ranger: no se pudo preparar el identificador de solicitud.";return out;}
-            if(!request(endpoint,nullptr,s->config,body,error,false,id)){out.status="Ranger/CDN: "+error;return out;}
+            if(!request(endpoint,nullptr,s->config,body,error,false,id,cancel)){out.status=cancel&&cancel->load()?"Reproduccion cancelada.":"Ranger/CDN: "+error;return out;}
             if(!ranger_decode(text(s->config,"key_base64"),mode,body,true,plain)){
                 const std::string chars="jWB7YtC3n9iXbEkUcJl1VxF4STpQoOIaRmh2M-efAgLwPqGr6uyD5vNsdH_Kz0Z8=\r\n";
                 size_t invalid=0;for(char c:body)if(chars.find(c)==std::string::npos)++invalid;
@@ -376,7 +408,10 @@ LoginAttempt service_bootstrap(const std::string& path) {
 #endif
         return true;
     };
-    if(!load_installation(path,config,out.status,entropy))return out;
+    if(!load_installation(path,config,out.status,entropy)){
+        trace("bootstrap:configuration_failed");
+        return out;
+    }
     if(!config.is_object()||text(config,"installation_serial").empty()||text(config,"password_salt").empty()){
         out.status="Actualiza todos los archivos del paquete.";return out;
     }
@@ -384,8 +419,7 @@ LoginAttempt service_bootstrap(const std::string& path) {
     if(hosts==config.end()||!hosts->is_array()||hosts->empty()||key.empty()){
         out.status="Configuracion del servicio incompleta.";return out;
     }
-    if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK){out.status="No se pudo iniciar cURL.";return out;}
-    struct CurlExit {~CurlExit(){curl_global_cleanup();}} cleanup;
+    CurlScope curl;if(!curl.ready){out.status="No se pudo iniciar cURL.";return out;}
     const std::string state_path=path.substr(0,path.find_last_of("/\\")+1)+"device_state.json";
     Json state=Json::object();
     {std::ifstream previous(state_path);if(previous){std::string saved((std::istreambuf_iterator<char>(previous)),{});
@@ -398,9 +432,6 @@ LoginAttempt service_bootstrap(const std::string& path) {
         {"hardwareInfo","Tegra X1"},{"model","Nintendo Switch"},{"product","Horizon homebrew"},
         {"cpu","arm64-v8a"},{"B29",""},{"reserve1",text(config,"device_id")},{"portalCode",""},
         {"deviceToken",""},{"sn",text(state,"sn")},{"drmId",""},{"sdkVer",0}};
-    auto post=[&](const char* route,Json payload,Json& data){
-        return api_post(config,common,route,std::move(payload),data,out.status);
-    };
     Json device={{"androidId",""},{"wifiMac",text(config,"device_id")},{"etheMac",""},
         {"serialNumber",text(config,"installation_serial")},{"diskInfo",""},{"ramSize",""},
         {"romSize",""},{"gatewayMac",""},{"cpuId",""},{"display","Horizon"},
@@ -408,7 +439,11 @@ LoginAttempt service_bootstrap(const std::string& path) {
         {"manufacturer","Nintendo"},{"fingerprint",""},{"host",""},{"device","Nintendo Switch"},
         {"board","nx"},{"tags","homebrew"}};
     Json token_data;
-    if(!post("/api/portalCore/v3/snToken",device,token_data))return out;
+    trace("bootstrap:device_token_begin");
+    if(!api_post(config,common,"/api/portalCore/v3/snToken",std::move(device),token_data,out.status,nullptr,&out.version_rejected)){
+        if(out.version_rejected)trace("bootstrap:version_rejected stage=device_token");
+        return out;
+    }
     const std::string token=text(token_data,"snToken");const bool existing=text(token_data,"isNew")=="1";
     std::string serial=existing?text(token_data,"sn"):"";
     if(serial.empty())serial=derive_device_serial(token,text(config,"password_salt"));
@@ -420,7 +455,12 @@ LoginAttempt service_bootstrap(const std::string& path) {
     Json activation={{"snToken",existing?"":token},{"authVersion",""},{"authCode",""},{"preCode",nullptr},
         {"macAddr",text(config,"device_id")},{"reserve1",text(config,"device_id")},
         {"openNum",open_count},{"channel","default"},{"matadata",""},{"signdata",""}};
-    Json session;if(!post("/api/portalCore/v8/active",activation,session))return out;
+    Json session;
+    trace("bootstrap:activation_begin");
+    if(!api_post(config,common,"/api/portalCore/v8/active",std::move(activation),session,out.status,nullptr,&out.version_rejected)){
+        if(out.version_rejected)trace("bootstrap:version_rejected stage=activation");
+        return out;
+    }
     auto portals=session.find("portalCodeList");
     if(text(session,"userId").empty()||text(session,"userToken").empty()||portals==session.end()||!portals->is_array()||portals->empty()||text(portals->front(),"portalCode").empty()){
         out.status="Activacion sin sesion completa. No se recibieron permisos del servicio.";return out;
@@ -430,7 +470,9 @@ LoginAttempt service_bootstrap(const std::string& path) {
     out.session->config=config;out.session->common=common;out.session->identity=session;
     out.session->common["portalCode"]=text(portals->front(),"portalCode");
     out.session->playlist=text(session,"playlistUrl");
+    trace("bootstrap:catalog_begin");
     auto root=service_root(out.session);out.catalog=std::move(root.catalog);
+    trace(root.ok?"bootstrap:catalog_loaded":"bootstrap:catalog_failed");
     out.status=root.status;return out;
 }
 
@@ -477,7 +519,7 @@ static void artwork(const Json& item,Entry& e){
         auto id=text(item,key);
         if(valid_imdb_id(id)){e.imdb_id=std::move(id);break;}
     }
-    for(const char* key:{"releaseYear","year","releaseDate"}) {
+    for(const char* key:{"releaseYear","year","releaseDate","productionYear","premiereDate"}) {
         const auto field=item.find(key);
         if(field==item.end())continue;
         const std::string value=field->is_number_integer()?field->dump():text(item,key);
@@ -559,14 +601,14 @@ BrowseResult service_channels(const std::shared_ptr<ServiceSession>& s,int id) {
     out.ok=true;out.status=std::to_string(out.catalog.entries.size())+" canales. A: solicitar reproduccion; B: categorias.";
     return out;
 }
-static SourceResult vod_source(const std::shared_ptr<ServiceSession>& s,const Entry& e,int variant);
-SourceResult service_source(const std::shared_ptr<ServiceSession>& s,const Entry& e,int variant) {
-    if(e.kind==EntryKind::Episode)return vod_source(s,e,variant);
+static SourceResult vod_source(const std::shared_ptr<ServiceSession>& s,const Entry& e,int variant,const std::atomic<bool>* cancel);
+SourceResult service_source(const std::shared_ptr<ServiceSession>& s,const Entry& e,int variant,const std::atomic<bool>* cancel) {
+    if(e.kind==EntryKind::Episode)return vod_source(s,e,variant,cancel);
     SourceResult out;
     if(!s||e.kind!=EntryKind::Channel||e.channel_code.empty()){out.status="Canal sin sesion valida.";return out;}
     CurlScope curl;if(!curl.ready){out.status="No se pudo iniciar cURL.";return out;}
     Json payload=identity(*s);payload.update({{"type","1"},{"columnId",nullptr},{"channelCode",e.channel_code}});
-    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v4/startPlayLive",payload,data,out.status))return out;
+    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v4/startPlayLive",payload,data,out.status,cancel))return out;
     const auto addresses=data.find("liveAddressList");
     if(addresses!=data.end()&&addresses->is_array())for(size_t i=0;i<addresses->size();++i)
         out.variants.push_back("Fuente "+std::to_string(i+1));
@@ -575,7 +617,7 @@ SourceResult service_source(const std::shared_ptr<ServiceSession>& s,const Entry
         if(static_cast<int>(i)!=variant)continue;
         const auto& address=(*addresses)[i];
         const std::string code=text(address,"playCode"),license=text(address,"license");
-        if(!license.empty()){auto resolved=resolve_ranger(s,RangerMode::Live,code,license,text(address,"tag"),text(address,"cdnType"),text(address,"AVFormat"));resolved.variants=out.variants;return resolved;}
+        if(!license.empty()){auto resolved=resolve_ranger(s,RangerMode::Live,code,license,text(address,"tag"),text(address,"cdnType"),text(address,"AVFormat"),cancel);resolved.variants=out.variants;return resolved;}
         if(valid_source(code)&&(code.rfind("https://",0)==0||code.rfind("http://",0)==0)){
             out.ok=true;out.source=code;out.status="Fuente autorizada recibida.";return out;
         }
@@ -583,7 +625,69 @@ SourceResult service_source(const std::shared_ptr<ServiceSession>& s,const Entry
     out.status="Ranger: no se recibio una URL directa ni una licencia utilizable.";return out;
 }
 
-static void append_assets(const Json& list,Catalog& catalog,int column,const std::string& fallback="") {
+static std::vector<std::string> metadata_labels(const Json& item,std::initializer_list<const char*> keys,const char* separators=",;|"){
+    std::vector<std::string> labels;
+    const auto add=[&](const Json& value){
+        std::string label=value.is_string()?value.get<std::string>():text(value,"name",text(value,"actorName",text(value,"countryName",text(value,"iso_3166_1"))));
+        const auto first=label.find_first_not_of(" \t\r\n");
+        if(first==std::string::npos||labels.size()>=32)return;
+        label=label.substr(first,label.find_last_not_of(" \t\r\n")-first+1);
+        if(label.size()<=100&&!search_key(label).empty())labels.push_back(std::move(label));
+    };
+    for(const char* key:keys){
+        const auto field=item.find(key);
+        if(field==item.end())continue;
+        if(field->is_array()){
+            for(const auto& value:*field)add(value);
+        }else if(field->is_string()){
+            const auto value=field->get<std::string>();
+            for(size_t start=0;start<value.size()&&labels.size()<32;){
+                const auto end=value.find_first_of(separators,start);
+                add(value.substr(start,end==std::string::npos?end:end-start));
+                if(end==std::string::npos)break;
+                start=end+1;
+            }
+        }else if(field->is_object())add(*field);
+        if(!labels.empty())break;
+    }
+    return labels;
+}
+static void read_edition_identity(const Json& item,Entry& entry){
+    entry.origin_countries=metadata_labels(item,{"originCountry","origin_country","originalCountry","productionCountries","countries","country","countryName"});
+    entry.cast=metadata_labels(item,{"cast","actors","actorList","actor","actorName","starring"},",;|/");
+    for(const char* field:{"parentSeriesId","seriesGroupId"}){
+        const auto id=text(item,field);
+        if(!id.empty()&&id.size()<=128){entry.parent_series_id=id;break;}
+    }
+    for(const char* field:{"seriesReleaseYear","seriesYear","seriesPremiereDate"}){
+        const auto value=text(item,field);
+        if(value.size()>=4&&(value.size()==4||value[4]=='-')&&value.substr(0,4).find_first_not_of("0123456789")==std::string::npos){
+            entry.series_premiere=value.substr(0,4);break;
+        }
+    }
+    if(entry.origin_countries.empty()){
+        auto name=series_name(entry.original_title).title;
+        const auto key=search_key(name);
+        if(name.find("(UK)")!=std::string::npos||name.find("(GB)")!=std::string::npos||
+           (key.size()>9&&key.compare(key.size()-9,9,"ukversion")==0))entry.origin_countries={"GB"};
+        else if(name.find("(US)")!=std::string::npos||name.find("(USA)")!=std::string::npos||
+                (key.size()>9&&key.compare(key.size()-9,9,"usversion")==0))entry.origin_countries={"US"};
+    }
+}
+static void enrich_asset(ServiceSession& session,Entry& entry){
+    const auto key=std::make_pair(entry.program_type,entry.content_id);
+    auto found=session.vod_metadata.find(key);
+    if(found==session.vod_metadata.end()){
+        if(session.vod_metadata.size()<10000&&!entry.release_year.empty())
+            session.vod_metadata.emplace(key,VodMetadata{entry.release_year});
+        return;
+    }
+    auto& saved=found->second;
+    if(entry.release_year.empty())entry.release_year=saved.year;
+    else saved.year=entry.release_year;
+}
+
+static void append_assets(const Json& list,Catalog& catalog,int column,const std::string& fallback) {
     if(!list.is_array())return;
     for(const auto& item:list) {
         const std::string id=text(item,"contentId");
@@ -594,6 +698,7 @@ static void append_assets(const Json& list,Catalog& catalog,int column,const std
         e.program_type=text(item,"type");
         if(e.program_type.empty())e.program_type=fallback;
         if(e.program_type!="0"&&e.program_type!="1"){catalog.warnings.push_back("Tipo de titulo no compatible.");continue;}
+        if(e.program_type=="0")read_edition_identity(item,e);
         catalog.entries.push_back(std::move(e));
     }
 }
@@ -603,28 +708,42 @@ static bool more_pages(const Json& data,int page,size_t count,int page_size=100,
     if(total.size()>10||total.find_first_not_of("0123456789")!=std::string::npos)return false;
     return std::strtoll(total.c_str(),nullptr,10)>static_cast<long long>(page)*page_size;
 }
-BrowseResult service_search(const std::shared_ptr<ServiceSession>& s,const std::string& query,int page) {
+BrowseResult service_search(const std::shared_ptr<ServiceSession>& s,const std::string& query,int page,const std::atomic<bool>* cancel) {
     BrowseResult out;if(!s){out.status="Pulsa Y para activar antes de buscar.";return out;}
-    if(query.empty()||query.size()>240||page<1||page>10000){out.status="Escribe un titulo para buscar.";return out;}
+    if(query.size()>240||search_key(query).empty()||page<1||page>10000){out.status="Escribe un titulo para buscar.";return out;}
+    if(page==1){
+        const auto cached=s->title_searches.find(query);
+        if(cached!=s->title_searches.end()){
+            out.ok=true;out.catalog=cached->second;
+            for(auto& entry:out.catalog.entries)if(entry.kind==EntryKind::Asset)enrich_asset(*s,entry);
+            return out;
+        }
+    }
     CurlScope curl;if(!curl.ready){out.status="No se pudo iniciar cURL.";return out;}
     Json payload=identity(*s);payload.update({{"columnId","-1"},{"value",query},{"type","1"},
         {"pageSize",100},{"pageNum",page},{"filter",""}});
-    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v3/searchByName",payload,data,out.status))return out;
+    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v3/searchByName",payload,data,out.status,cancel))return out;
     const auto groups=data.find("searchItemList");
     if(groups==data.end()||!groups->is_array()){out.status="Busqueda: formato de resultados no reconocido.";return out;}
     size_t received=0;
     for(const auto& group:*groups){const auto list=group.find("itemList");if(list==group.end()||!list->is_array())continue;
         received+=list->size();append_assets(*list,out.catalog,-1,text(group,"programType"));}
-    if(more_pages(data,page,received)){
+    for(auto& entry:out.catalog.entries)enrich_asset(*s,entry);
+    // Grouped results can be shorter than pageSize. The caller stops if a page adds no new titles.
+    if(!out.catalog.entries.empty()&&page<10000){
         Entry next;next.title="Mas resultados >";next.kind=EntryKind::SearchPage;next.query=query;next.page=page+1;
         out.catalog.entries.push_back(std::move(next));
     }
     out.catalog.title="Resultados de busqueda";
+    if(page==1){
+        if(s->title_searches.size()>=16)s->title_searches.erase(s->title_searches.begin());
+        s->title_searches.emplace(query,out.catalog);
+    }
     out.ok=true;out.status=received?"Busqueda: pagina "+std::to_string(page)+". A: abrir titulo; B: volver.":"Sin resultados para esa busqueda.";
     return out;
 }
-BrowseResult service_search_all(const std::shared_ptr<ServiceSession>& s,const std::string& query,const std::function<bool(size_t,size_t)>& progress){
-    BrowseResult out;out.catalog.title="Resultados: "+query;
+BrowseResult service_search_live(const std::shared_ptr<ServiceSession>& s,const std::string& query,const std::function<bool(size_t,size_t)>& progress){
+    BrowseResult out;out.catalog.title="Canales: "+query;
     if(!s||query.empty()||query.size()>240){out.status="Escribe un nombre para buscar.";return out;}
     const auto key=search_key(query);if(key.empty()){out.status="Escribe letras o numeros para buscar.";return out;}
     std::set<std::string> codes;size_t done=0,failed=0;
@@ -635,24 +754,34 @@ BrowseResult service_search_all(const std::shared_ptr<ServiceSession>& s,const s
             out.catalog.entries.push_back(e);if(out.catalog.entries.size()>=3000)break;
         }
     }
-    auto vod=service_search(s,query);if(vod.ok){out.catalog.entries.insert(out.catalog.entries.end(),vod.catalog.entries.begin(),vod.catalog.entries.end());}
-    else out.catalog.warnings.push_back("No se pudo consultar peliculas y series; reintenta la busqueda.");
     if(failed)out.catalog.warnings.push_back("Algunas categorias de TV no respondieron; reintenta para completar.");
-    out.ok=vod.ok||!out.catalog.entries.empty()||(!s->live_categories.empty()&&!failed);
+    out.ok=done>failed||s->live_categories.empty();
+    out.status=std::to_string(out.catalog.entries.size())+" canales encontrados.";
+    if(!out.catalog.warnings.empty())out.status+=" "+out.catalog.warnings.front();
+    return out;
+}
+BrowseResult service_search_all(const std::shared_ptr<ServiceSession>& s,const std::string& query,const std::function<bool(size_t,size_t)>& progress){
+    auto out=service_search_live(s,query,progress);
+    out.catalog.title="Resultados: "+query;
+    auto vod=service_search(s,query);
+    out.ok=out.ok||vod.ok;
+    if(vod.ok)out.catalog.entries.insert(out.catalog.entries.end(),vod.catalog.entries.begin(),vod.catalog.entries.end());
+    else out.catalog.warnings.push_back(vod.status);
     out.status=std::to_string(out.catalog.entries.size())+" resultados: canales, peliculas y series.";
     if(!out.catalog.warnings.empty())out.status+=" Resultados parciales: "+out.catalog.warnings.front();
     return out;
 }
-static BrowseResult vod_list(const std::shared_ptr<ServiceSession>& s,const Entry& e) {
+static BrowseResult vod_list(const std::shared_ptr<ServiceSession>& s,const Entry& e,const std::atomic<bool>* cancel=nullptr) {
     BrowseResult out;Json payload=identity(*s);
     payload.update({{"columnId",e.column_id},{"columnType","2"},{"pageSize",24},
         {"pageNum",e.page},{"numDisplay",24},{"encryptVersion",0}});
-    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v3/getShelveData",payload,data,out.status))return out;
+    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v3/getShelveData",payload,data,out.status,cancel))return out;
     const auto list=data.find("assetList");if(list==data.end()||!list->is_array()){
         out.status="Catalogo VOD: respuesta sin titulos reconocidos.";return out;}
     append_assets(*list,out.catalog,e.column_id,e.program_type);
     out.catalog.vod_page=true;
     const size_t usable=out.catalog.entries.size();
+    for(auto& entry:out.catalog.entries)enrich_asset(*s,entry);
     const auto covers=std::count_if(out.catalog.entries.begin(),out.catalog.entries.end(),[](const Entry& entry){return !entry.artwork.empty();});
     char stage[160];std::snprintf(stage,sizeof(stage),"vod:list page=%d received=%zu usable=%zu omitted=%zu covers=%zu",e.page,list->size(),usable,out.catalog.warnings.size(),static_cast<size_t>(covers));trace(stage);
     if(usable&&more_pages(data,e.page,list->size(),24,"assetListTotalSize")){Entry next=e;next.kind=EntryKind::VodPage;next.title="Mas titulos >";next.page=e.page+1;
@@ -662,36 +791,220 @@ static BrowseResult vod_list(const std::shared_ptr<ServiceSession>& s,const Entr
     else out.status=std::to_string(usable)+" titulos. Pagina "+std::to_string(e.page)+". A: abrir; X: buscar; B: volver.";
     return out;
 }
+static BrowseResult vod_categories(const std::shared_ptr<ServiceSession>& s,const Entry& e,const std::atomic<bool>* cancel){
+    BrowseResult out;
+    const auto cached=s->vod_categories.find(e.column_id);
+    if(cached!=s->vod_categories.end()){out.ok=true;out.catalog=cached->second;return out;}
+    if(e.column_id<0){out.status="Categoria VOD sin identificador valido.";return out;}
+    Json payload=identity(*s);payload.update({{"columnId",e.column_id},{"specialFlag","0"},{"pageNum",1},
+        {"pageSize",1000},{"numDisplay",nullptr},{"isAv1","0"}});
+    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v3/getColumnContents",payload,data,out.status,cancel))return out;
+    const auto list=data.find("childColumnList");
+    if(list==data.end()||!list->is_array()){out.status="VOD: respuesta de categorias no reconocida.";return out;}
+    for(const auto& item:*list){const int id=column_id(item);if(id<0||protected_item(item)){
+            out.catalog.warnings.push_back("Categoria restringida o incompatible omitida.");continue;}
+        Entry category;category.title=title(item);category.kind=EntryKind::VodCategory;
+        category.column_id=id;category.program_type=e.program_type;out.catalog.entries.push_back(std::move(category));
+        if(out.catalog.entries.size()>=1000)break;
+    }
+    s->vod_categories.emplace(e.column_id,out.catalog);
+    out.ok=true;out.status="Categorias VOD. A: abrir; X: buscar; B: volver.";return out;
+}
+
+static bool load_vod_detail(const std::shared_ptr<ServiceSession>& s,const Entry& e,Json& info,
+                            std::string& status,const std::atomic<bool>* cancel);
+static bool add_series_identity(const std::shared_ptr<ServiceSession>& s,Entry& season,const std::atomic<bool>* cancel){
+    Json info;std::string status;
+    if(!load_vod_detail(s,season,info,status,cancel))return false;
+    Entry identity;artwork(info,identity);read_edition_identity(info,identity);
+    if(!identity.description.empty())season.description=std::move(identity.description);
+    if(!identity.original_title.empty())season.original_title=std::move(identity.original_title);
+    if(!identity.imdb_id.empty())season.imdb_id=std::move(identity.imdb_id);
+    if(!identity.parent_series_id.empty())season.parent_series_id=std::move(identity.parent_series_id);
+    if(!identity.series_premiere.empty())season.series_premiere=std::move(identity.series_premiere);
+    if(!identity.origin_countries.empty())season.origin_countries=std::move(identity.origin_countries);
+    if(!identity.cast.empty())season.cast=std::move(identity.cast);
+    if(season.artwork.empty()){season.artwork=std::move(identity.artwork);season.artwork_cache=std::move(identity.artwork_cache);}
+    return true;
+}
+BrowseResult service_discover(const std::shared_ptr<ServiceSession>& s,const Catalog& root,const Catalog& search,bool next,const std::atomic<bool>* cancel){
+    BrowseResult out;
+    if(!s){out.status="Pulsa Y para conectar con el catalogo.";return out;}
+    CurlScope curl;
+    if(!curl.ready){out.status="No se pudo iniciar cURL.";return out;}
+    const auto cancelled=[&]{return cancel&&cancel->load();};
+    auto& result=out.catalog;
+    result.description=search.description;
+    std::vector<Entry> sources=next?search.search_sources:std::vector<Entry>{};
+    bool partial=false;
+    if(!next&&!search_key(search.search_query).empty()){
+        Entry source;source.kind=EntryKind::SearchPage;source.query=search.search_query;
+        sources.push_back(std::move(source));
+        result.description.clear();
+    }else if(!next){
+        bool fallback=false;
+        for(const auto& section:root.entries){
+            if(section.kind!=EntryKind::Section)continue;
+            if(cancelled())break;
+            const auto categories=vod_categories(s,section,cancel);
+            if(!categories.ok){partial=true;continue;}
+            const auto& entries=categories.catalog.entries;
+            const Entry* latest=nullptr;
+            int latest_rank=0;
+            for(const auto& category:entries){
+                const int rank=recent_section_rank(category.title);
+                if(rank>latest_rank){latest=&category;latest_rank=rank;}
+            }
+            if(!latest){
+                if(entries.empty()&&!categories.catalog.warnings.empty())continue;
+                fallback=true;
+                latest=entries.empty()?&section:&entries.front();
+            }
+            sources.push_back(*latest);
+        }
+        result.description=fallback?"Selecciones del catalogo de XuperTV":"Novedades del catalogo de XuperTV";
+    }
+    // Fetch a single page from each relevant section. Keep the service order within each section.
+    std::vector<std::vector<Entry>> batches;
+    size_t failed=0;
+    for(const auto& source:sources){
+        if(cancelled())break;
+        BrowseResult response;
+        if(source.kind==EntryKind::SearchPage)response=service_search(s,source.query,source.page,cancel);
+        else{
+            const auto cached=s->first_discovery_pages.find(source.column_id);
+            if(source.page==1&&cached!=s->first_discovery_pages.end()){
+                response.ok=true;response.catalog=cached->second;
+            }else{
+                response=vod_list(s,source,cancel);
+                if(source.page==1&&response.ok)s->first_discovery_pages.emplace(source.column_id,response.catalog);
+            }
+        }
+        if(!response.ok){
+            partial=true;++failed;
+            if(next)result.search_sources.push_back(source);
+            continue;
+        }
+        std::vector<Entry> titles;
+        for(auto& title:response.catalog.entries){
+            if(title.kind==EntryKind::SearchPage||title.kind==EntryKind::VodPage){
+                result.search_sources.push_back(std::move(title));continue;
+            }
+            if(title.kind==EntryKind::Asset)titles.push_back(std::move(title));
+        }
+        batches.push_back(std::move(titles));
+    }
+    if(cancelled()){out.status="Busqueda cancelada.";return out;}
+    if((!sources.empty()&&failed==sources.size())||(sources.empty()&&partial)){
+        out.status="No se pudo consultar el catalogo. Reintenta Buscar.";return out;
+    }
+    // Interleave movies and series on the first screen while preserving each source's order.
+    size_t largest=0;
+    for(const auto& batch:batches)largest=std::max(largest,batch.size());
+    for(size_t i=0;i<largest;++i)for(auto& batch:batches)if(i<batch.size()){
+        enrich_asset(*s,batch[i]);
+        result.entries.push_back(std::move(batch[i]));
+    }
+    if(!result.search_sources.empty()){
+        Entry more;more.kind=EntryKind::SearchPage;more.title="Mas resultados >";result.entries.push_back(std::move(more));
+    }
+    out.ok=true;
+    if(partial)out.status="Algunas secciones no respondieron.";
+    return out;
+}
+static bool load_vod_detail(const std::shared_ptr<ServiceSession>& s,const Entry& e,Json& info,
+                            std::string& status,const std::atomic<bool>* cancel){
+    if(e.program_type=="0"){
+        const auto cached=s->season_details.find(e.content_id);
+        if(cached!=s->season_details.end()){info=cached->second;return true;}
+    }
+    Json payload=identity(*s);payload.update({{"contentId",e.content_id},{"type",e.program_type},
+        {"sortType","0"},{"language",text(s->config,"language","es")},{"macAddr",text(s->config,"device_id")}});
+    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v4/getItemData",payload,data,status,cancel))return false;
+    const auto asset=data.find("assetData");
+    if(asset==data.end()||!asset->is_object()){status="Titulo sin ficha reconocida.";return false;}
+    if(protected_item(*asset)){status="Titulo restringido: control de PIN pendiente.";return false;}
+    info=std::move(*asset);
+    if(e.program_type=="0"&&info.dump().size()<=128*1024){
+        if(s->season_details.size()>=12)s->season_details.erase(s->season_details.begin());
+        s->season_details.emplace(e.content_id,info);
+    }
+    return true;
+}
+
+BrowseResult service_seasons(const std::shared_ptr<ServiceSession>& s,const Entry& entry,const std::atomic<bool>* cancel){
+    BrowseResult out;
+    if(!s){out.status="Pulsa Y para conectar con el catalogo.";return out;}
+    CurlScope curl;
+    if(!curl.ready){out.status="No se pudo iniciar cURL.";return out;}
+    const auto cancelled=[&]{return cancel&&cancel->load();};
+    const Entry seed=entry.seasons&&!entry.seasons->empty()?entry.seasons->front():entry;
+    const auto name=series_name(seed.title);
+    if(name.season<0||comparable_title(name.title).empty()){out.status="No se reconocio la temporada.";return out;}
+    std::vector<Entry> candidates=entry.seasons?*entry.seasons:std::vector<Entry>{seed};
+    std::set<std::string> seen;
+    for(const auto& candidate:candidates)seen.insert(candidate.content_id);
+    const auto base=comparable_title(name.title);
+    for(int page=1;page<=2&&!cancelled();++page){
+        auto reply=service_search(s,name.title,page,cancel);
+        if(!reply.ok)break;
+        size_t names_found=0,new_titles=0;
+        for(auto& candidate:reply.catalog.entries){
+            if(candidate.kind!=EntryKind::Asset||candidate.program_type!="0")continue;
+            const auto parsed=series_name(candidate.title);
+            if(parsed.season<0||comparable_title(parsed.title)!=base)continue;
+            ++names_found;
+            if(!entry.edition.empty()&&entry.seasons&&!matches_series_edition(*entry.seasons,candidate))continue;
+            if(candidates.size()<48&&seen.insert(candidate.content_id).second){
+                candidates.push_back(std::move(candidate));
+                ++new_titles;
+            }
+        }
+        const bool more=!reply.catalog.entries.empty()&&reply.catalog.entries.back().kind==EntryKind::SearchPage;
+        if(!more||!names_found||(page>1&&!new_titles)||candidates.size()>=48)break;
+    }
+    if(entry.edition.empty()&&needs_edition_metadata(candidates)){
+        size_t detail_requests=0;
+        // Resolve candidates with duplicate season numbers first; they distinguish remakes.
+        std::map<int,size_t> counts;
+        for(const auto& candidate:candidates)++counts[series_name(candidate.title).season];
+        std::stable_sort(candidates.begin(),candidates.end(),[&](const Entry& a,const Entry& b){
+            return counts[series_name(a.title).season]>counts[series_name(b.title).season];
+        });
+        for(auto& candidate:candidates){
+            if(cancelled()||detail_requests>=3)break;
+            if(!candidate.parent_series_id.empty()||!candidate.origin_countries.empty()||!candidate.imdb_id.empty())continue;
+            if(!s->season_details.count(candidate.content_id))++detail_requests;
+            add_series_identity(s,candidate,cancel);
+        }
+    }
+    out.catalog=season_picker(seed,std::move(candidates),!entry.edition.empty());
+    if(!entry.edition.empty())out.catalog.title+=" | "+entry.edition;
+    out.ok=true;
+    if(cancelled())out.status="Busqueda detenida. Temporadas confirmadas hasta ahora.";
+    else out.status="A: abrir. B: volver.";
+    return out;
+}
+
 BrowseResult service_browse(const std::shared_ptr<ServiceSession>& s,const Entry& e) {
     if(e.kind==EntryKind::SearchPage)return service_search(s,e.query,e.page);
     BrowseResult out;if(!s){out.status="Pulsa Y para activar el dispositivo.";return out;}
     CurlScope curl;if(!curl.ready){out.status="No se pudo iniciar cURL.";return out;}
     if(e.kind==EntryKind::VodPage||e.kind==EntryKind::VodCategory)return vod_list(s,e);
-    if(e.kind==EntryKind::Section) {
-        if(e.column_id<0){out.status="Categoria VOD sin identificador valido.";return out;}
-        Json payload=identity(*s);payload.update({{"columnId",e.column_id},{"specialFlag","0"},{"pageNum",1},
-            {"pageSize",1000},{"numDisplay",nullptr},{"isAv1","0"}});
-        Json data;if(!api_post(s->config,s->common,"/api/portalCore/v3/getColumnContents",payload,data,out.status))return out;
-        const auto list=data.find("childColumnList");
-        if(list==data.end()||!list->is_array()){out.status="VOD: respuesta de categorias no reconocida.";return out;}
-        for(const auto& item:*list){const int id=column_id(item);if(id<0||protected_item(item)){
-                out.catalog.warnings.push_back("Categoria restringida o incompatible omitida.");continue;}
-            Entry category;category.title=title(item);category.kind=EntryKind::VodCategory;
-            category.column_id=id;category.program_type=e.program_type;out.catalog.entries.push_back(std::move(category));
-            if(out.catalog.entries.size()>=1000)break;
-        }
-        if(list->empty())return vod_list(s,e);
-        out.ok=true;out.status="Categorias VOD. A: abrir; X: buscar; B: volver.";return out;
+    if(e.kind==EntryKind::Section){
+        out=vod_categories(s,e,nullptr);
+        if(out.ok&&out.catalog.entries.empty()&&out.catalog.warnings.empty())return vod_list(s,e);
+        return out;
     }
     if(e.kind!=EntryKind::Asset||e.content_id.empty()||(e.program_type!="0"&&e.program_type!="1")) {
         out.status="Titulo no compatible.";return out;
     }
-    Json payload=identity(*s);payload.update({{"contentId",e.content_id},{"type",e.program_type},
-        {"sortType","0"},{"language",text(s->config,"language","es")},{"macAddr",text(s->config,"device_id")}});
-    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v4/getItemData",payload,data,out.status))return out;
-    const auto asset=data.find("assetData");
-    if(asset==data.end()||!asset->is_object()){out.status="Titulo sin ficha reconocida.";return out;}
-    if(protected_item(*asset)){out.status="Titulo restringido: control de PIN pendiente.";return out;}
+    Json asset_info;
+    if(!load_vod_detail(s,e,asset_info,out.status,nullptr))return out;
+    const auto* asset=&asset_info;
+    Entry cover;artwork(*asset,cover);
+    cover.program_type=e.program_type;cover.content_id=e.content_id;
+    enrich_asset(*s,cover);
     const auto episodes=asset->find("simpleProgramList");
     if(episodes==asset->end()||!episodes->is_array()){out.status="Ficha recibida sin videos o episodios reconocidos.";return out;}
     for(const auto& item:*episodes){const std::string id=text(item,"contentId");if(id.empty()||protected_item(item))continue;
@@ -701,11 +1014,22 @@ BrowseResult service_browse(const std::shared_ptr<ServiceSession>& s,const Entry
         video.show=title(*asset);if(video.release_year.empty())video.release_year=e.release_year;
         if(video.original_title.empty())video.original_title=e.original_title;
         if(video.imdb_id.empty())video.imdb_id=e.imdb_id;
-        video.title=e.program_type=="0"?"Episodio "+text(item,"seriesNumber","?")+" - "+title(item):"Reproducir: "+title(*asset);
+        if(e.program_type=="0"){
+            const auto number=text(item,"seriesNumber","?");
+            const auto name=title(item);
+            const auto heading="Episodio "+number;
+            const auto show=comparable_title(e.title),detail_show=comparable_title(video.show);
+            const auto episode=comparable_title(name);
+            video.title=heading+" - "+name;
+            video.display_title=heading;
+            if(name!="Sin nombre"&&episode!=show+number&&episode!=detail_show+number&&episode!=comparable_title(heading))
+                video.display_title+="  "+name;
+        }else video.title="Reproducir: "+title(*asset);
         out.catalog.entries.push_back(std::move(video));if(out.catalog.entries.size()>=10000)break;
     }
+    out.catalog.episode_list=e.program_type=="0";
     out.catalog.title=title(*asset);out.catalog.description=clean_description(text(*asset,"description",text(*asset,"descriptionCompt")));
-    Entry cover;artwork(*asset,cover);out.catalog.artwork=cover.artwork.empty()?e.artwork:cover.artwork;out.catalog.artwork_cache=cover.artwork_cache.empty()?e.artwork_cache:cover.artwork_cache;
+    out.catalog.artwork=cover.artwork.empty()?e.artwork:cover.artwork;out.catalog.artwork_cache=cover.artwork_cache.empty()?e.artwork_cache:cover.artwork_cache;
     out.ok=true;out.status=e.program_type=="0"?"Episodios. A: solicitar reproduccion; B: volver.":"Pelicula. A: solicitar reproduccion; B: volver.";
     return out;
 }
@@ -723,7 +1047,7 @@ static void subtitle_files(const Json& sub,size_t number,std::vector<SubtitleSou
         if(f!=sub.end()&&f->is_array())for(const auto& x:*f)files.push_back(&x);
         else if(f!=sub.end()&&f->is_object())files.push_back(&*f);}
     if(files.empty())files.push_back(&sub);
-    const SubtitleSource* chosen=nullptr;std::vector<SubtitleSource> candidates;
+    size_t first_srt=0;bool has_srt=false;std::vector<SubtitleSource> candidates;
     for(const Json* f:files){if(!f->is_object())continue;
         std::string url=first_text(*f,{"url","fileUrl","path","src","link","address","subtitleUrl"});
         std::string type=lower(first_text(*f,{"fileType","type","format","ext","extension"}));
@@ -733,10 +1057,10 @@ static void subtitle_files(const Json& sub,size_t number,std::vector<SubtitleSou
         if(url.rfind("https://",0)!=0)continue;
         if(!type.empty()&&type!="srt"&&type!="vtt"&&type!="webvtt"&&type!="ass"&&type!="ssa"&&type!="txt"&&type!="sub")continue;
         candidates.push_back({language,url,lower(text(*f,"md5"))});
-        if(type=="srt"&&!chosen)chosen=&candidates.back();
+        if(type=="srt"&&!has_srt){first_srt=candidates.size()-1;has_srt=true;}
     }
     if(candidates.empty())return;
-    const SubtitleSource pick=chosen?*chosen:candidates.front();
+    const auto& pick=candidates[first_srt];
     for(const auto& x:out)if(x.url==pick.url)return;
     if(out.size()<32)out.push_back(pick);
 }
@@ -756,13 +1080,13 @@ static void collect_subtitles(const Json& node,std::vector<SubtitleSource>& out,
 }
 static std::string key_summary(const Json& o){std::string keys;if(!o.is_object())return keys;
     for(auto it=o.begin();it!=o.end()&&keys.size()<400;++it){keys+=it.key();keys+=',';}return keys;}
-static SourceResult vod_source(const std::shared_ptr<ServiceSession>& s,const Entry& e,int variant) {
+static SourceResult vod_source(const std::shared_ptr<ServiceSession>& s,const Entry& e,int variant,const std::atomic<bool>* cancel) {
     SourceResult out;if(!s||e.content_id.empty()){out.status="Video sin sesion valida.";return out;}
     CurlScope curl;if(!curl.ready){out.status="No se pudo iniciar cURL.";return out;}
     Json payload=identity(*s);payload.update({{"columnId",-1},{"contentId",e.content_id},
         {"seriesContentId",e.series_id.empty()?Json(nullptr):Json(e.series_id)},{"type","1"},
         {"startTime",0},{"authType",nullptr},{"episodeNumberList",nullptr}});
-    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v10/startPlayVOD",payload,data,out.status))return out;
+    Json data;if(!api_post(s->config,s->common,"/api/portalCore/v10/startPlayVOD",payload,data,out.status,cancel))return out;
     const auto episodes=data.find("episodeList");
     if(episodes==data.end()||!episodes->is_array()){out.status="Video autorizado sin fuentes reconocidas.";return out;}
     struct Candidate {std::string code,license,tag,label;};std::vector<Candidate> candidates;
@@ -791,17 +1115,18 @@ static SourceResult vod_source(const std::shared_ptr<ServiceSession>& s,const En
         if(out.subtitles.empty()){trace(("sub:episode_keys "+episode_keys).c_str());trace(("sub:response_keys "+key_summary(data)).c_str());}}
     for(size_t i=0;i<candidates.size();++i)out.variants.push_back(std::to_string(i+1)+". "+candidates[i].label);
     if(variant>=0&&static_cast<size_t>(variant)<candidates.size()){
-        const auto& c=candidates[variant];auto resolved=resolve_ranger(s,RangerMode::Vod,c.code,c.license,c.tag,"1");
+        const auto& c=candidates[variant];auto resolved=resolve_ranger(s,RangerMode::Vod,c.code,c.license,c.tag,"1","",cancel);
         resolved.variants=out.variants;resolved.subtitles=out.subtitles;return resolved;
     }
     out.status="El servicio no devolvio fuentes autorizadas para este video.";return out;
 }
-bool service_subtitle(const std::shared_ptr<ServiceSession>& s,const SubtitleSource& sub,std::string& data,std::string& error){
+bool service_subtitle(const std::shared_ptr<ServiceSession>& s,const SubtitleSource& sub,std::string& data,std::string& error,const std::atomic<bool>* cancel){
     data.clear();if(!s){error="No hay sesion para cargar subtitulos.";return false;}
+    if(cancel&&cancel->load())return false;
     CurlScope curl;if(!curl.ready){error="No se pudo iniciar HTTP.";return false;}
     std::string received;
     // Subtitle host receives no media or portal authentication headers.
-    if(!request(sub.url,nullptr,s->config,received,error,false))return false;
+    if(!request(sub.url,nullptr,s->config,received,error,false,"",cancel))return false;
     if(received.empty()||received.size()>1024*1024){error="Subtitulo vacio o demasiado grande.";return false;}
     if(!sub.md5.empty()){
         unsigned char digest[16];if(mbedtls_md5_ret(reinterpret_cast<const unsigned char*>(received.data()),received.size(),digest)){error="No se pudo verificar el subtitulo.";return false;}

@@ -1,8 +1,19 @@
-# Navegacion del catalogo 0.14
+# Navegación del catálogo 0.15.0
 
-Consulta README.md: cuadrilla y menu lateral; X busca todo; R3 o boton tactil
-guarda/quita canales; Favoritos en Inicio. Menos abre donaciones. Y vuelve
-a Inicio; el catalogo se carga al iniciar.
+- Al iniciar, `A` elige el perfil. **No volver a preguntar** usa el perfil actual en los siguientes arranques. Podés reactivar el selector desde **Ajustes → Perfiles**.
+- En **Ajustes → Perfiles**, podés cambiar de perfil, editar su nombre y avatar o eliminarlo con confirmación.
+- El botón destacado **X Buscar** abre el buscador desde el catálogo. Dentro de Buscar, **X Nombre** edita el nombre. En TV en vivo, `ZR` busca canales.
+- En **Buscar**, `ZR` alterna entre **Todos**, **Películas** y **Series** y conserva el nombre escrito.
+- En **Buscar**, `R3` carga **Más resultados** cuando hay otra página.
+- En **Ajustes → Pestañas visibles**, `A` muestra u oculta la pestaña seleccionada. La barra conserva **Ajustes**.
+- Cada edición tiene su propia tarjeta. `A` abre sus temporadas y permite elegir una ficha cuando hay alternativas.
+- En **Ajustes → Temporadas** podés elegir **Juntar temporadas** o **Separar temporadas**. **Buscar más temporadas** consulta el catálogo desde el selector de una serie.
+- En **Ajustes → Audio y subtítulos** elegí portugués, español o inglés como audio predeterminado. Los subtítulos tienen su propio idioma y una opción para iniciarlos desactivados.
+- `L3` guarda o quita canales, películas y ediciones de series en Favoritos.
+- `Arriba` desde la primera fila lleva a las pestanas. En Ajustes podes consultar y borrar la cache de portadas.
+- `-` abre Recientes. Ahí, `A` continúa lo que estabas viendo y `ZR` abre los episodios de la temporada. `Y` vuelve a Inicio.
+
+- Si aparece un **!** rojo sobre **Ajustes**, abrí **Nueva versión encontrada** para revisar la actualización.
 
 # Reproductor 0.10
 

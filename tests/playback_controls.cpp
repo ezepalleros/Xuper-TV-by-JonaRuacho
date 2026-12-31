@@ -15,7 +15,7 @@ int main(int argc,char** argv){
     xs::trace_reset();xs::View view;std::string error;assert(view.open(error));
     xs::PlaybackOptions options;options.font=view.font;options.title="Prueba: pelicula con dos idiomas";
     options.variants={"720p / Espanol","1080p / Ingles"};options.items={"Episodio 1","Episodio 2"};options.start=2;
-    options.subtitles={"Espanol externo"};options.subtitle_loader=[](size_t,std::string& data,std::string&){data="1\n00:00:00,000 --> 00:00:25,000\nSubtitulo externo verificado\n";return true;};
+    options.subtitles={"Espanol externo"};options.subtitle_loader=[](size_t,std::string& data,std::string&,const std::atomic<bool>*){data="1\n00:00:00,000 --> 00:00:25,000\nSubtitulo externo verificado\n";return true;};
     auto* renderer=view.renderer;
     for(int scenario=0;scenario<8;++scenario){
         xs::PlaybackOutcome result;

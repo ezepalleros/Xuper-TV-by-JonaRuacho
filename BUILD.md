@@ -25,7 +25,7 @@ python3 packaging/build_release.py
 ```
 
 `make` genera `xuperswitch.nro`. El script crea en `dist/` el ZIP de Switch,
-el ZIP de fuentes y sus sumas SHA-256. El ZIP de Switch incluye una lista
+el ZIP de fuentes, el archivo independiente `xuperswitch.nro` y sus sumas SHA-256. El ZIP de Switch incluye una lista
 y un clip de prueba local, la fuente y el almacén público de certificados.
 Los archivos de configuración autorizada se agregan en la microSD del
 usuario siguiendo [INSTALAR.md](INSTALAR.md). Para distribuir un binario,
@@ -40,7 +40,7 @@ y las dependencias Python de prueba:
 ```sh
 python3 -m pip install -r tests/requirements.txt
 make -f Makefile.host test test-errors test-state test-saved test-vpn-profile test-tmdb
-make -f Makefile.host test-ranger test-service
+make -f Makefile.host test-ranger test-service test-update
 ```
 
 Si las bibliotecas están fuera de las rutas de búsqueda del sistema, configura

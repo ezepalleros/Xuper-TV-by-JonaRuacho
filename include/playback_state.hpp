@@ -1,6 +1,7 @@
 #pragma once
 #define JSON_NOEXCEPTION 1
 #include "json.hpp"
+#include "playback_preferences.hpp"
 #include <fstream>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,7 @@ struct PlaybackHistory {
     std::string path;
     const char* last_error="none";
     Json positions=Json::object(),durations=Json::object();double speed=1,volume=100;bool auto_next=true;
+    PlaybackPreferences preferences;
     explicit PlaybackHistory(std::string filename=default_path):path(std::move(filename)){
         // Recover a save interrupted between the two renames.
         auto read=[](const std::string& filename){
@@ -34,6 +36,23 @@ struct PlaybackHistory {
         if(j.contains("speed")&&j["speed"].is_number())speed=std::clamp(j["speed"].get<double>(),0.5,2.0);
         if(j.contains("volume")&&j["volume"].is_number())volume=std::clamp(j["volume"].get<double>(),0.0,100.0);
         if(j.contains("auto_next")&&j["auto_next"].is_boolean())auto_next=j["auto_next"].get<bool>();
+        const auto settings=j.find("preferences");
+        if(settings!=j.end()&&settings->is_object()){
+            if(settings->contains("group_seasons")&&(*settings)["group_seasons"].is_boolean())preferences.group_seasons=(*settings)["group_seasons"].get<bool>();
+            const auto tabs=settings->find("hidden_tabs");
+            if(tabs!=settings->end()&&tabs->is_object())for(int i=0;i<NavSettings;++i){
+                const auto tab=tabs->find(tab_keys[i]);
+                if(tab!=tabs->end()&&tab->is_boolean())preferences.hidden_tabs[i]=tab->get<bool>();
+            }
+            for(const auto* key:{"audio","subtitles"}){
+                const auto value=settings->find(key);
+                const bool subs=std::string_view(key)=="subtitles";
+                if(value!=settings->end()&&value->is_string()){
+                    auto code=value->get<std::string>();
+                    if(valid_language_choice(code,subs))(subs?preferences.subtitles:preferences.audio)=std::move(code);
+                }
+            }
+        }
     }
     double position(const std::string& id)const{const auto i=positions.find(id);
         if(i==positions.end()||!i->is_number())return 0;
@@ -42,7 +61,8 @@ struct PlaybackHistory {
     bool finished(const std::string& id)const{const auto i=positions.find(id);return i!=positions.end()&&i->is_number()&&i->get<double>()<0;}
     // Fraction watched (0..1) for progress bars; -1 when the length is unknown.
     double progress(const std::string& id)const{if(finished(id))return 1;const double pos=position(id);const auto d=durations.find(id);
-        if(pos<=0||d==durations.end()||!d->is_number())return -1;const double len=d->get<double>();return len>0?std::clamp(pos/len,0.0,1.0):-1;}
+        if(pos<=0||d==durations.end()||!d->is_number())return -1;
+        const double len=d->get<double>();return len>0?std::clamp(pos/len,0.0,1.0):-1;}
     bool save(const std::string& id,double position_value,double speed_value,double volume_value,bool next,bool ended,double duration_value=0){
         last_error="invalid_preferences";
         if(!std::isfinite(speed_value)||!std::isfinite(volume_value))return false;
@@ -51,8 +71,24 @@ struct PlaybackHistory {
         if(!id.empty()&&id.size()<=512&&std::isfinite(duration_value)&&duration_value>0&&duration_value<86400)durations[id]=duration_value;
         while(positions.size()>500)positions.erase(positions.begin());
         while(durations.size()>500)durations.erase(durations.begin());
+        return persist();
+    }
+    bool save_preferences(const PlaybackPreferences& next){
+        if(!valid_language_choice(next.audio,false)||!valid_language_choice(next.subtitles,true))return false;
+        auto previous=preferences;
+        preferences=next;
+        if(persist())return true;
+        preferences=std::move(previous);
+        return false;
+    }
+private:
+    bool persist(){
         const std::string temp=path+".tmp";std::ofstream file(temp,std::ios::trunc);
-        file<<Json({{"positions",positions},{"durations",durations},{"speed",speed},{"volume",volume},{"auto_next",auto_next}}).dump();file.close();
+        Json tabs=Json::object();
+        for(int i=0;i<NavSettings;++i)tabs[tab_keys[i]]=preferences.hidden_tabs[i];
+        const Json settings={{"group_seasons",preferences.group_seasons},{"audio",preferences.audio},{"subtitles",preferences.subtitles},{"hidden_tabs",tabs}};
+        file<<Json({{"positions",positions},{"durations",durations},{"speed",speed},{"volume",volume},{"auto_next",auto_next},
+            {"preferences",settings}}).dump();file.close();
         if(!file.good()){last_error="write";return false;}
         const std::string backup=path+".bak";
         // FAT may not support replacing an existing destination by rename.

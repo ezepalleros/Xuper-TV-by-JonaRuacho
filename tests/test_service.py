@@ -83,6 +83,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 assert request['pageNum'] in [1,2]
                                 data={'assetList':[{'contentId':'movie-test','name':'Pelicula de prueba','posterList':[{'fileUrl':'https://images.example.invalid/movie.jpg'}],'description':'Ficha sintetica','type':'1','programType':'Largometraje'}],
                                     'assetListTotalSize':25}
+                            elif request['columnId'] in [310,320]:
+                                assert request['pageNum']==1
+                                name='Pelicula reciente' if request['columnId']==310 else 'Prueba de plataforma'
+                                data={'assetList':[{'contentId':'movie-test','name':name,'type':'1'}],'assetListTotalSize':1}
                             else:
                                 assert request['columnId']==120 and request['pageNum']==1
                                 data={'assetList':[{'contentId':'series-test','name':'Serie de prueba','type':'0','programType':'Drama'}],'assetListTotalSize':1}
@@ -91,7 +95,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             assert request['sortType']=='0' and request['macAddr']=='02:00:00:00:00:01'
                             if request['type']=='1':
                                 assert request['contentId']=='movie-test'
-                                asset={'contentId':'movie-test','name':'Pelicula','simpleProgramList':[{'contentId':'movie-video','name':'Completa'}]}
+                                asset={'contentId':'movie-test','name':'Pelicula','releaseYear':2024,'platformName':'Netflix',
+                                    'simpleProgramList':[{'contentId':'movie-video','name':'Completa'}]}
+                            elif request['contentId'] in ['game-season-1','game-season-2']:
+                                number=request['contentId'][-1]
+                                show='Juego de prueba T'+number
+                                asset={'contentId':request['contentId'],'name':show,
+                                    'description':'Un concurso ficticio donde varios equipos compiten durante toda una semana.',
+                                    'simpleProgramList':[{'contentId':'game-video-'+number,'seriesNumber':1,'name':show+'_1'}]}
                             else:
                                 assert request['type']=='0' and request['contentId']=='series-test'
                                 asset={'contentId':'series-test','name':'Serie','simpleProgramList':[
@@ -109,11 +120,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 assert request['contentId']=='episode-one' and request['seriesContentId']=='series-test'
                                 response={'returnCode':'permission-denied'}
                         elif self.path=='/api/portalCore/v3/searchByName':
-                            assert request['value']=='Prueba ñ' and request['columnId']=='-1' and request['type']=='1'
+                            assert request['columnId']=='-1' and request['type']=='1'
                             assert request['pageSize']==100 and request['filter']==''
                             assert request['pageNum'] in [1,2]
-                            groups=[{'programType':'Cine','itemList':[{'contentId':'movie-test','name':'Prueba','type':'1','programType':'Drama'}]}]
-                            if request['pageNum']==1:groups.append({'programType':'TV','itemList':[{'contentId':'series-test','name':'Serie Prueba','type':'0','programType':'Comedia'}]})
+                            if request['value']=='Juego de prueba':
+                                groups=[{'programType':'TV','itemList':[{'contentId':f'game-season-{number}',
+                                    'name':f'Juego de prueba T{number}','type':'0'} for number in [2,1]]}] if request['pageNum']==1 else []
+                            else:
+                                assert request['value']=='Prueba ñ'
+                                groups=[{'programType':'Cine','itemList':[{'contentId':'movie-test','name':'Prueba','type':'1','programType':'Drama'}]}]
+                                if request['pageNum']==1:groups.append({'programType':'TV','itemList':[{'contentId':'series-test','name':'Serie Prueba','type':'0','programType':'Comedia'}]})
                             response={'returnCode':'0','data':encrypt({'searchItemList':groups,'totalSize':101})}
                         else:raise AssertionError('unexpected VOD route')
                     elif self.path=='/api/portalCore/v3/getColumnContents':
@@ -127,7 +143,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             if self.mode=='bootstrap_catalog_missing':data={'childColumnList':[]}
                         elif self.mode=='bootstrap_vod' and request['columnId'] in [110,120]:
                             assert request['specialFlag']=='0'
-                            data={'childColumnList':[{'id':300,'name':'Estrenos'}] if request['columnId']==110 else []}
+                            data={'childColumnList':[{'id':300,'name':'Ciencia ficción'},{'id':310,'name':'2026 Películas teatrales'},
+                                {'id':320,'name':'Netflix'}] if request['columnId']==110 else []}
                         else:
                             assert request['columnId']==100 and request['specialFlag']=='0'
                             data={'childColumnList':[{'id':200,'name':'Noticias'},

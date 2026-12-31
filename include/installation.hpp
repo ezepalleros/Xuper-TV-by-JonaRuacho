@@ -25,9 +25,9 @@ inline bool load_installation(const std::string& path,InstallationJson& config,s
     const auto slash=path.find_last_of("/\\");const std::string folder=slash==std::string::npos?"":path.substr(0,slash+1);
     if(stat((folder+"device_state.json").c_str(),&st)==0){error="Conserva la activacion: restaura tu service.json anterior.";return false;}
     if(errno!=ENOENT){error="No se pudo comprobar el estado de activacion.";return false;}
-    if(!read_installation_json(folder+"service.template.json",config)){error="Falta service.json o tu plantilla autorizada service.template.json.";return false;}
+    if(!read_installation_json(folder+"service.template.json",config)){error="Falta service.template.json junto al NRO.";return false;}
     for(const char* key:{"installation_serial","device_id","userId","userToken","sn","password","username"})if(config.contains(key)){
-        error="La plantilla contiene datos de instalacion. Restaura tu service.json si ya tienes una identidad.";return false;
+        error="La plantilla publica contiene datos de instalacion; usa el paquete oficial.";return false;
     }
     auto nonempty=[&](const char* key){auto i=config.find(key);return i!=config.end()&&i->is_string()&&!i->get_ref<const std::string&>().empty();};
     if(!config.contains("portal_hosts")||!config["portal_hosts"].is_array()||config["portal_hosts"].empty()||!nonempty("key_base64")||!nonempty("password_salt")||!nonempty("app_id")){

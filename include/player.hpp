@@ -5,13 +5,14 @@
 #include <SDL.h>
 #include <SDL_ttf.h>
 #include <functional>
+#include <atomic>
 namespace xs {
 struct PlaybackOptions {
     TTF_Font* font=nullptr;
     std::string title;
     std::vector<std::string> variants,items;
     std::vector<std::string> subtitles;
-    std::function<bool(size_t,std::string&,std::string&)> subtitle_loader;
+    std::function<bool(size_t,std::string&,std::string&,const std::atomic<bool>*)> subtitle_loader;
     int variant=0,item=0;
     double start=0;
     double speed=1,volume=100;
@@ -19,12 +20,13 @@ struct PlaybackOptions {
     bool paused=false;
     // Automatic recovery bookkeeping carried across reloads of the same item.
     std::string preferred_subtitle; // service subtitle language to load automatically
+    std::string audio_language,subtitle_default;
     int auto_reloads=0;
     Uint32 last_auto_reload=0;
 };
 struct PlaybackOutcome {
     int next_item=-1,next_variant=-1;
-    double position=0,speed=1,volume=100;
+    double position=-1,speed=1,volume=100;
     double audio_delay=0,sub_delay=0,sub_scale=1,aspect=-1;
     int64_t audio=-1,subtitle=-1;
     bool ended=false,paused=false;

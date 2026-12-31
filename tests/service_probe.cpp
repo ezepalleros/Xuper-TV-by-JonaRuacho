@@ -44,7 +44,10 @@ int main(int argc,char** argv) {
     if(mode=="bootstrap_vod"){
         if(!result.authenticated||!result.session||result.catalog.entries.size()!=3)return 1;
         auto movies=xs::service_browse(result.session,result.catalog.entries[0]);
-        if(!movies.ok||movies.catalog.entries.size()!=1)return 1;
+        if(!movies.ok||movies.catalog.entries.size()!=3)return 1;
+        xs::Catalog discovery;discovery.search_screen=true;
+        auto recent=xs::service_discover(result.session,result.catalog,discovery,false,nullptr);
+        if(!recent.ok||recent.catalog.entries.size()!=2||recent.catalog.entries.front().title!="Pelicula reciente"||recent.catalog.entries[1].program_type!="0")return 1;
         auto films=xs::service_browse(result.session,movies.catalog.entries[0]);
         if(!films.ok||films.catalog.entries.size()!=2||films.catalog.entries[0].artwork!="https://images.example.invalid/movie.jpg"||films.catalog.entries[0].description!="Ficha sintetica")return 1;
         auto detail=xs::service_browse(result.session,films.catalog.entries[0]);
@@ -61,8 +64,24 @@ int main(int argc,char** argv) {
         if(episode_source.ok||episode_source.status.find("rechazo permission-denied")==std::string::npos)return 1;
         auto search=xs::service_search(result.session,"Prueba ñ");
         if(!search.ok||search.catalog.entries.size()!=3||search.catalog.entries.back().kind!=xs::EntryKind::SearchPage)return 1;
+        if(search.catalog.entries[0].release_year!="2024")return 1;
+        discovery.search_query="Prueba ñ";
+        discovery.media_scope=xs::MediaScope::Movies;
+        auto filtered=xs::service_discover(result.session,result.catalog,discovery,false,nullptr);
+        if(!filtered.ok||xs::append_search_page(discovery,std::move(filtered.catalog))!=2||discovery.entries.size()!=2||
+           discovery.entries.front().content_id!="movie-test"||discovery.entries.back().kind!=xs::EntryKind::SearchPage)return 1;
+        xs::Catalog games;games.search_query="Juego de prueba";
+        auto matched=xs::service_discover(result.session,result.catalog,games,false,nullptr);
+        if(!matched.ok||xs::append_search_page(games,std::move(matched.catalog))!=2||games.entries.size()!=2||!games.entries.front().seasons)return 1;
+        const auto seasons=xs::service_seasons(result.session,games.entries.front(),nullptr);
+        if(!seasons.ok||!seasons.catalog.season_list||seasons.catalog.entries.size()!=2||seasons.catalog.entries[0].content_id!="game-season-1")return 1;
+        const auto second=xs::service_browse(result.session,seasons.catalog.entries[1]);
+        if(!second.ok||!second.catalog.episode_list||second.catalog.entries.size()!=1||
+           second.catalog.entries.front().series_id!="game-season-2"||second.catalog.entries.front().display_title!="Episodio 1")return 1;
         auto more=xs::service_browse(result.session,search.catalog.entries.back());
-        if(!more.ok||more.catalog.entries.size()!=1)return 1;
+        if(!more.ok||more.catalog.entries.size()!=2||more.catalog.entries.back().kind!=xs::EntryKind::SearchPage)return 1;
+        xs::Catalog combined;
+        if(xs::append_search_page(combined,search.catalog)!=2||xs::append_search_page(combined,more.catalog)!=0||combined.entries.size()!=2)return 1;
         auto empty=xs::service_search(result.session,"");
         if(empty.ok)return 1;
         size_t progress=0;auto unified=xs::service_search_all(result.session,"Prueba ñ",[&](size_t done,size_t total){progress=total;return done<=total;});
@@ -89,6 +108,7 @@ int main(int argc,char** argv) {
         return again.ok&&again.catalog.entries.size()==1?0:1;
     }
     if(mode=="bootstrap_success"||mode=="bootstrap_existing")return result.authenticated&&result.catalog.entries.size()==1?0:1;
+    if(result.version_rejected!=(mode=="bootstrap_version"))return 1;
     if(mode=="bootstrap_version")return !result.authenticated&&result.status.find("version fuera")!=std::string::npos?0:1;
     if(mode=="bootstrap_denied")return !result.authenticated&&result.status.find("rechazo")!=std::string::npos?0:1;
     if(mode=="bootstrap_incomplete")return !result.authenticated&&result.status.find("sesion completa")!=std::string::npos?0:1;

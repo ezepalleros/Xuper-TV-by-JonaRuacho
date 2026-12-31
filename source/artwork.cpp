@@ -1,6 +1,7 @@
 #include "artwork.hpp"
 #include "trace.hpp"
 #include "tmdb.hpp"
+#include "profiles.hpp"
 #include <curl/curl.h>
 #ifdef __SWITCH__
 #include "vpn.hpp"
@@ -25,6 +26,11 @@
 #include <ctime>
 #include <chrono>
 #include <array>
+#include <cerrno>
+#include <shared_mutex>
+#ifndef __SWITCH__
+#include <filesystem>
+#endif
 namespace xs {
 #ifdef __SWITCH__
 static const char* directory="sdmc:/switch/xuperswitch/artwork/";
@@ -90,11 +96,43 @@ static SDL_Surface* decode(const std::string& bytes){
         }
     }return surface;
 }
+struct CacheFile{std::string path;time_t time;uint64_t size;};
+static std::vector<CacheFile> cache_files(ArtworkCacheInfo& info,bool include_temporary){
+    std::vector<CacheFile> files;
+    DIR* dir=opendir(directory);
+    if(!dir){info.error=errno!=ENOENT;return files;}
+    while(true){
+        errno=0;
+        const auto* entry=readdir(dir);
+        if(!entry){info.error|=errno!=0;break;}
+        const std::string name=entry->d_name;
+        if(name.size()<20||name.substr(0,16).find_first_not_of("0123456789abcdef")!=std::string::npos)continue;
+        const auto suffix=name.substr(16);
+        if(suffix!=".img"&&!(include_temporary&&suffix==".img.tmp"))continue;
+        const auto path=std::string(directory)+name;
+#ifndef __SWITCH__
+        std::error_code error;
+        if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(path,error))){info.error|=bool(error);continue;}
+#endif
+        struct stat st{};
+        if(stat(path.c_str(),&st)!=0){info.error=true;continue;}
+        if(!S_ISREG(st.st_mode)||st.st_size<0)continue;
+        const auto size=static_cast<uint64_t>(st.st_size);
+        files.push_back({path,st.st_mtime,size});
+        info.bytes+=size;
+        ++info.files;
+    }
+    closedir(dir);
+    return files;
+}
 static void trim_cache(){
-    DIR* d=opendir(directory);if(!d)return;struct Item{std::string path;time_t time;size_t size;};std::vector<Item> files;size_t total=0;
-    while(auto* e=readdir(d)){std::string name=e->d_name;if(name.size()!=20||name.substr(16)!=".img")continue;struct stat st{};const auto p=std::string(directory)+name;if(stat(p.c_str(),&st)==0&&S_ISREG(st.st_mode)){files.push_back({p,st.st_mtime,static_cast<size_t>(st.st_size)});total+=st.st_size;}}closedir(d);
-    std::sort(files.begin(),files.end(),[](const Item& a,const Item& b){return a.time<b.time;});size_t count=files.size();
-    for(const auto& f:files){if(total<=192*1024*1024&&count<=768)break;if(std::remove(f.path.c_str())==0){total-=f.size;--count;}}
+    ArtworkCacheInfo info;
+    auto files=cache_files(info,false);
+    std::sort(files.begin(),files.end(),[](const CacheFile& a,const CacheFile& b){return a.time<b.time;});
+    for(const auto& file:files){
+        if(info.bytes<=192*1024*1024&&info.files<=768)break;
+        if(std::remove(file.path.c_str())==0){info.bytes-=file.size;--info.files;}
+    }
 }
 static std::string read_token(){
     std::ifstream file(token_path,std::ios::binary);
@@ -144,8 +182,43 @@ static void network_options(CURL* curl,bool has_ca){
     curl_easy_setopt(curl,CURLOPT_SSL_VERIFYHOST,2L);
     if(has_ca)curl_easy_setopt(curl,CURLOPT_CAINFO,ca);
 }
+static std::string read_avatar_file(const std::string& path){
+    std::ifstream file(path,std::ios::binary|std::ios::ate);
+    const auto size=file.tellg();
+    if(size<=0||size>static_cast<std::streamoff>(limit))return {};
+    std::string bytes(static_cast<size_t>(size),'\0');
+    file.seekg(0);
+    return file.read(bytes.data(),size)?std::move(bytes):std::string{};
+}
+static std::string amiibo_download(const std::string& url,bool has_ca,const std::atomic<bool>& cancel){
+    if(cancel.load())return {};
+#ifdef __SWITCH__
+    if(!vpn_proxy()||vpn_error())return {};
+#endif
+    std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> curl(curl_easy_init(),curl_easy_cleanup);
+    if(!curl)return {};
+    auto* client=curl.get();
+    std::string bytes;
+    network_options(client,has_ca);
+    curl_easy_setopt(client,CURLOPT_URL,url.c_str());
+    curl_easy_setopt(client,CURLOPT_NOSIGNAL,1L);
+    curl_easy_setopt(client,CURLOPT_ACCEPT_ENCODING,"");
+    curl_easy_setopt(client,CURLOPT_MAXFILESIZE_LARGE,static_cast<curl_off_t>(limit));
+    curl_easy_setopt(client,CURLOPT_WRITEFUNCTION,receive);
+    curl_easy_setopt(client,CURLOPT_WRITEDATA,&bytes);
+    curl_easy_setopt(client,CURLOPT_NOPROGRESS,0L);
+    curl_easy_setopt(client,CURLOPT_XFERINFODATA,&cancel);
+    curl_easy_setopt(client,CURLOPT_XFERINFOFUNCTION,+[](void* state,curl_off_t,curl_off_t,curl_off_t,curl_off_t){
+        return static_cast<const std::atomic<bool>*>(state)->load()?1:0;
+    });
+    long code=0;
+    const auto result=curl_easy_perform(client);
+    curl_easy_getinfo(client,CURLINFO_RESPONSE_CODE,&code);
+    return result==CURLE_OK&&code==200&&!cancel.load()?std::move(bytes):std::string{};
+}
+static std::string avatar_folder(){return std::string(Profiles::directory)+"avatars/";}
 struct Artwork::Impl {
-    SDL_Renderer* renderer;std::mutex mutex,cache_mutex;std::condition_variable wake;bool stop=false;
+    SDL_Renderer* renderer;std::mutex mutex;std::shared_mutex cache_mutex;std::condition_variable wake;bool stop=false;
     std::array<std::thread,4> workers;
     struct Job{std::string url,key,original_key,tmdb_key,public_key;PosterQuery query;bool retried=false,fast=false;unsigned page=0;};
     struct Transfer{Impl* owner;unsigned page;};
@@ -172,6 +245,7 @@ struct Artwork::Impl {
     bool queue_changed=false;
     unsigned cache_writes=0;
     unsigned page=0;
+    unsigned cache_cleared_page=0;
     std::chrono::steady_clock::time_point retry_after{};
     SDL_Texture* request(const std::string& url,const std::string& original_key,const Entry* title,bool fast);
     explicit Impl(SDL_Renderer* r):renderer(r),token(read_token()),has_ca(std::ifstream(ca).good()){
@@ -327,9 +401,13 @@ struct Artwork::Impl {
                 job=std::move(jobs.front());jobs.pop_front();
             }
             const auto path=std::string(directory)+job.original_key+".img";
-            auto* surface=job.original_key.empty()?nullptr:read_cover(path,job.url.empty());
-            if(!surface&&!job.public_key.empty())surface=read_cover(std::string(directory)+job.public_key+".img");
-            if(!surface&&!job.tmdb_key.empty())surface=read_cover(std::string(directory)+job.tmdb_key+".img");
+            SDL_Surface* surface=nullptr;
+            {
+                std::shared_lock lock(cache_mutex);
+                if(!job.original_key.empty())surface=read_cover(path,job.url.empty());
+                if(!surface&&!job.public_key.empty())surface=read_cover(std::string(directory)+job.public_key+".img");
+                if(!surface&&!job.tmdb_key.empty())surface=read_cover(std::string(directory)+job.tmdb_key+".img");
+            }
             bool can_download=curl_ready;
 #ifdef __SWITCH__
             can_download=can_download&&!vpn_error();
@@ -380,13 +458,16 @@ struct Artwork::Impl {
             }
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                if(page!=job.page&&!surface){pending.erase(job.key);queue_changed=true;}
+                if(job.page<cache_cleared_page||(page!=job.page&&!surface)){
+                    if(surface)SDL_FreeSurface(surface);
+                    pending.erase(job.key);queue_changed=true;
+                }
                 else if(retry&&!stop){job.retried=true;jobs.push_back(std::move(job));}
                 else ready.push_back({job.key,surface});
             }
             if(!store_path.empty()){
-                std::lock_guard<std::mutex> lock(cache_mutex);
-                if(save_cover(store_path,bytes)&&++cache_writes>=24){trim_cache();cache_writes=0;}
+                std::unique_lock lock(cache_mutex);
+                if(job.page>=cache_cleared_page&&save_cover(store_path,bytes)&&++cache_writes>=24){trim_cache();cache_writes=0;}
             }
         }
     }
@@ -403,9 +484,83 @@ struct Artwork::Impl {
 Artwork::Artwork(SDL_Renderer* r):impl(new Impl(r)){}
 Artwork::~Artwork()=default;
 bool Artwork::tmdb_enabled()const{return !impl->token.empty();}
+bool Artwork::network_ready()const{return impl->curl_ready;}
 SDL_Texture* Artwork::tmdb_logo()const{return impl->logo;}
+#ifdef __SWITCH__
+extern "C" {
+    extern const unsigned char xuper_app_logo[];
+    extern const std::uint32_t xuper_app_logo_size;
+}
+#endif
+SDL_Texture* Artwork::app_logo()const{
+#ifdef __SWITCH__
+    auto* surface=decode(std::string(reinterpret_cast<const char*>(xuper_app_logo),xuper_app_logo_size));
+#else
+    auto* surface=read_cover("icon.jpg",true);
+#endif
+    if(!surface)return nullptr;
+    auto* texture=SDL_CreateTextureFromSurface(impl->renderer,surface);
+    SDL_FreeSurface(surface);
+    return texture;
+}
 SDL_Texture* Artwork::get(const std::string& url,const std::string& original_key,const Entry* title,bool visible_vod){
     return impl->request(url,original_key,title,visible_vod);
+}
+bool Artwork::preview_failed(const std::string& key)const{return impl->failed.count(key)!=0;}
+SDL_Texture* Artwork::avatar(const std::string& id){
+    if(!valid_amiibo_id(id))return nullptr;
+    auto& p=*impl;
+    const auto key="amiibo:"+id;
+    const auto item=p.textures.find(key);
+    if(item!=p.textures.end()){
+        item->second.used=++p.clock;
+        return item->second.value;
+    }
+    auto* surface=read_cover(avatar_folder()+id+".png",true);
+    if(!surface)return nullptr;
+    auto* texture=SDL_CreateTextureFromSurface(p.renderer,surface);
+    SDL_FreeSurface(surface);
+    if(texture){
+        if(p.textures.size()>=32){
+            auto old=std::min_element(p.textures.begin(),p.textures.end(),[](const auto& a,const auto& b){return a.second.used<b.second.used;});
+            SDL_DestroyTexture(old->second.value);
+            p.textures.erase(old);
+        }
+        p.textures.emplace(key,Impl::Texture{texture,++p.clock});
+    }
+    return texture;
+}
+std::vector<Amiibo> Artwork::amiibo_catalog(const std::atomic<bool>& cancel)const{
+    const auto path=avatar_folder()+"amiibo.json";
+    auto cached=parse_amiibo_catalog(read_avatar_file(path));
+    if(!cached.empty()||!impl->curl_ready||cancel.load())return cached;
+    const auto bytes=amiibo_download("https://www.amiiboapi.org/api/amiibo/",impl->has_ca,cancel);
+    auto figures=parse_amiibo_catalog(bytes);
+    if(!figures.empty()){
+        mkdir(avatar_folder().c_str(),0777);
+        save_cover(path,bytes);
+    }
+    return figures;
+}
+bool Artwork::save_avatar(const std::string& id,const std::string& url,const std::atomic<bool>& cancel)const{
+    if(!amiibo_image_url(url,id)||cancel.load())return false;
+    const auto path=avatar_folder()+id+".png";
+    if(auto* surface=read_cover(path,true)){
+        SDL_FreeSurface(surface);
+        return true;
+    }
+    std::string bytes;
+    {
+        std::shared_lock lock(impl->cache_mutex);
+        bytes=read_avatar_file(std::string(directory)+artwork_key(url)+".img");
+    }
+    if(bytes.empty()&&impl->curl_ready)bytes=amiibo_download(url,impl->has_ca,cancel);
+    if(cancel.load()||bytes.size()<8||png_sig_cmp(reinterpret_cast<png_const_bytep>(bytes.data()),0,8)!=0)return false;
+    auto* surface=decode(bytes);
+    if(!surface)return false;
+    SDL_FreeSurface(surface);
+    mkdir(avatar_folder().c_str(),0777);
+    return save_cover(path,bytes);
 }
 SDL_Texture* Artwork::Impl::request(const std::string& url,const std::string& original_key,const Entry* title,bool fast){
     const bool valid_key=original_key.size()==16&&original_key.find_first_not_of("0123456789abcdef")==std::string::npos;
@@ -437,9 +592,44 @@ void Artwork::prioritize_page(){
     for(const auto& job:p.jobs)p.pending.erase(job.key);
     p.jobs.clear();
 }
+ArtworkCacheInfo Artwork::cache_info() const {
+    std::shared_lock lock(impl->cache_mutex);
+    ArtworkCacheInfo info;
+    cache_files(info,true);
+    return info;
+}
+ArtworkCacheInfo Artwork::clear_cache(){
+    auto& p=*impl;
+    std::unique_lock disk_lock(p.cache_mutex);
+    {
+        std::lock_guard lock(p.mutex);
+        p.cache_cleared_page=++p.page;
+        for(const auto& job:p.jobs)p.pending.erase(job.key);
+        p.jobs.clear();
+        for(const auto& ready:p.ready){
+            if(ready.surface)SDL_FreeSurface(ready.surface);
+            p.pending.erase(ready.key);
+        }
+        p.ready.clear();
+        p.failed.clear();
+    }
+    for(const auto& texture:p.textures)SDL_DestroyTexture(texture.second.value);
+    p.textures.clear();
+    p.cache_writes=0;
+    ArtworkCacheInfo before,removed;
+    const auto files=cache_files(before,true);
+    removed.error=before.error;
+    for(const auto& file:files){
+        if(std::remove(file.path.c_str())!=0){removed.error=true;continue;}
+        removed.bytes+=file.size;
+        ++removed.files;
+    }
+    return removed;
+}
 bool Artwork::poll(){auto& p=*impl;std::deque<Impl::Ready> ready;bool changed;
-    {std::lock_guard<std::mutex> lock(p.mutex);ready.swap(p.ready);changed=p.queue_changed;p.queue_changed=false;}
-    for(auto& r:ready){p.pending.erase(r.key);
+    {std::lock_guard<std::mutex> lock(p.mutex);ready.swap(p.ready);changed=p.queue_changed;p.queue_changed=false;
+        for(const auto& r:ready)p.pending.erase(r.key);}
+    for(auto& r:ready){
         const bool has_surface=r.surface!=nullptr;
         SDL_Texture* t=nullptr;
         if(has_surface){t=SDL_CreateTextureFromSurface(p.renderer,r.surface);SDL_FreeSurface(r.surface);}

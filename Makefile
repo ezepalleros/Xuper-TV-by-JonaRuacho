@@ -1,7 +1,7 @@
 TARGET := xuperswitch
 APP_TITLE := XuperTV NX
 APP_AUTHOR := Comunidad XuperTV NX
-APP_VERSION := 0.14.3
+APP_VERSION := $(shell sed -n 's/^#define XUPER_VERSION "\(.*\)"/\1/p' include/version.hpp)
 
 ifeq ($(strip $(DEVKITPRO)),)
 $(error Instala devkitPro y abre su terminal MSYS2; falta DEVKITPRO)
@@ -21,7 +21,7 @@ CXXFLAGS := -std=c++17 -O2 -g -Wall -Wextra -fno-rtti -fno-exceptions $(ARCH) \
 LDFLAGS := $(ARCH) -specs=$(DEVKITPRO)/libnx/switch.specs \
     -L$(DEVKITPRO)/libnx/lib -Wl,-Map,$(TARGET).map
 LIBS := $(shell $(PKG_CONFIG) --static --libs $(PKGS)) -lpng16 -ljpeg -lwebp -lmbedcrypto -lnx
-OBJECTS := build/main.o build/catalog.o build/player.o build/codec.o build/ranger_codec.o build/service.o build/view.o build/artwork.o build/tmdb.o build/trace.o
+OBJECTS := build/main.o build/catalog.o build/player.o build/codec.o build/ranger_codec.o build/service.o build/view.o build/artwork.o build/tmdb.o build/trace.o build/update.o build/app_logo.o
 LWIP := third_party/lwip
 WIREGUARD := third_party/wireguard-lwip/src
 VPN_CPP := $(wildcard source/vpn/*.cpp)
@@ -33,15 +33,31 @@ OBJECTS += $(VPN_OBJECTS)
 LDFLAGS += -Wl,--wrap=socket,--wrap=connect,--wrap=getaddrinfo,--wrap=gethostbyaddr,--wrap=sendto
 NROFLAGS := --nacp=$(TARGET).nacp --icon=icon.jpg
 .DEFAULT_GOAL := all
-.PHONY: all clean
+.PHONY: all diagnostico-arranque clean
 all: $(TARGET).nro
+DIAGNOSTIC := build/xuper-arranque
+DIAGNOSTIC_OBJECTS := $(filter-out build/main.o build/trace.o,$(OBJECTS)) build/diagnostic-main.o build/diagnostic-trace.o
+diagnostico-arranque: $(DIAGNOSTIC).nro
+$(DIAGNOSTIC).nro: $(DIAGNOSTIC).elf $(DIAGNOSTIC).nacp icon.jpg
+	elf2nro $< $@ --nacp=$(DIAGNOSTIC).nacp --icon=icon.jpg
+$(DIAGNOSTIC).nacp: Makefile include/version.hpp
+	@mkdir -p $(@D)
+	nacptool --create "XuperTV NX - Diagnostico" "$(APP_AUTHOR)" "$(APP_VERSION)" $@
+$(DIAGNOSTIC).elf: $(DIAGNOSTIC_OBJECTS)
+	$(CXX) $(subst $(TARGET).map,$(DIAGNOSTIC).map,$(LDFLAGS)) -o $@ $(DIAGNOSTIC_OBJECTS) $(LIBS)
+build/diagnostic-%.o: source/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -DXUPER_STARTUP_DIAGNOSTIC -MMD -MP -c $< -o $@
 $(TARGET).nro: $(TARGET).elf $(TARGET).nacp icon.jpg
-$(TARGET).nacp: Makefile
+$(TARGET).nacp: Makefile include/version.hpp
 $(TARGET).elf: $(OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJECTS) $(LIBS)
 build/%.o: source/%.cpp include/catalog.hpp include/player.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+build/app_logo.o: source/app_logo.S icon.jpg
+	@mkdir -p $(@D)
+	$(CC) $(ARCH) -c $< -o $@
 build/source/vpn/%.o: source/vpn/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -std=gnu++17 -MMD -MP -c $< -o $@
@@ -50,4 +66,4 @@ build/%.o: %.c
 	$(CC) -std=gnu11 -O2 -g $(ARCH) -D__SWITCH__ -I$(DEVKITPRO)/libnx/include $(VPN_INCLUDES) -MMD -MP -c $< -o $@
 clean:
 	rm -rf build $(TARGET).nro $(TARGET).nacp $(TARGET).elf $(TARGET).map
--include $(OBJECTS:.o=.d)
+-include $(OBJECTS:.o=.d) build/diagnostic-main.d build/diagnostic-trace.d

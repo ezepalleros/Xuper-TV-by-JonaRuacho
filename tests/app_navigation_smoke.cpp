@@ -9,7 +9,9 @@ static std::string file_text(const char* path){std::ifstream f(path);return std:
 template<class Predicate>static void until(Predicate test){const auto start=std::chrono::steady_clock::now();while(!test()){assert(std::chrono::steady_clock::now()-start<std::chrono::seconds(25));SDL_Delay(25);}SDL_Delay(200);}
 int main(int argc,char** argv){
     std::thread input([]{
-        // No Y event: activation/catalogue must start on launch.
+        // Select the default profile before the automatic activation.
+        until([]{return file_text("diagnostico.log").find("view:ready")!=std::string::npos;});
+        key(SDLK_RETURN);
         until([]{return file_text("diagnostico.log").find("bootstrap:accepted")!=std::string::npos;});
         key(SDLK_x);SDL_Event text{};text.type=SDL_TEXTINPUT;std::strcpy(text.text.text,"Prueba ñ");SDL_PushEvent(&text);SDL_Delay(100);key(SDLK_RETURN);
         until([]{return file_text("diagnostico.log").find("catalog:search_loaded")!=std::string::npos;});key(SDLK_f);

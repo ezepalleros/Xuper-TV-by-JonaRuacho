@@ -1,13 +1,13 @@
 # XuperTV NX
 
 Cliente homebrew nativo para Nintendo Switch. Proyecto comunitario en C++17,
-libnx, SDL2 y libmpv. Versión del código: **0.14.3**.
+libnx, SDL2 y libmpv. Versión del código: **0.15.0**.
 
 Este fork parte de XuperTV NX 0.14.3, basado en el proyecto de Jona Ruacho.
 
 ## Descargar e instalar en Switch
 
-En Releases de este fork, descarga **XuperTV_NX_0.14.3_Switch.zip**, descomprímelo
+En [Releases de este fork](https://github.com/ezepalleros/Xuper-TV-by-JonaRuacho/releases/latest), descargá **XuperTV-NX-0.15.0_Switch.zip**, descomprimilo
 y copia la carpeta `switch` completa a la raíz de tu tarjeta microSD. Abre hbmenu
 con memoria completa (manteniendo **R** al iniciar un juego) e inicia XuperSwitch.
 No necesitas compilar ni instalar Python para usar este paquete.
@@ -22,7 +22,7 @@ Junto a `xuperswitch.nro`, coloca estos archivos en tu microSD:
 | Archivo | Uso |
 | --- | --- |
 | `proton.conf` | **Obligatorio.** Perfil WireGuard que el usuario genera en su cuenta de Proton VPN. Usa un `Endpoint` IPv4 numérico, un DNS IPv4 y `AllowedIPs = 0.0.0.0/0`. |
-| `tmdb.token` | **Opcional.** Credencial personal (*API Read Access Token*) de TMDB para buscar portadas adicionales. Cinemeta y Metahub aportan portadas sin cuenta. |
+| `tmdb.token` | **Opcional.** Credencial personal (*API Read Access Token*) de TMDB para buscar portadas adicionales. Cinemeta y Metahub aportan portadas sin cuenta. |
 
 ### Cómo debe quedar la carpeta en la microSD
 
@@ -32,7 +32,7 @@ sdmc:/switch/xuperswitch/
 ├── cacert.pem             <- incluido en el ZIP
 ├── catalog.m3u            <- incluido en el ZIP
 ├── font.ttf               <- incluido en el ZIP
-├── service.template.json  <- incluido en el ZIP
+├── service.template.json  <- si tu instalación usa una plantilla autorizada
 ├── test.mp4               <- incluido en el ZIP
 ├── tmdb-logo.png          <- incluido en el ZIP
 ├── proton.conf            <- obligatorio (tu perfil de Proton VPN)
@@ -41,8 +41,9 @@ sdmc:/switch/xuperswitch/
 
 ### Al actualizar una instalación existente
 
-Conserva `service.json`, `device_state.json`, `playback_state.json`,
-`library_state.json` y las copias `.bak`. El ZIP no incluye esos archivos.
+Conservá `service.json`, `device_state.json`, `playback_state.json`,
+`library_state.json`, `profiles.json`, los datos de cada perfil y sus copias `.bak`.
+El ZIP no incluye esos archivos.
 Si existe activación pero falta `service.json`, restaura tu copia anterior: el
 cliente no crea otra identidad para sustituir una activación existente.
 
@@ -109,6 +110,31 @@ exactas, deja el marcador de imagen. El catálogo y el video siguen a cargo del
 servicio original. Borra `tmdb.token` de la SD y reinicia la app si quieres
 desactivar este respaldo.
 
+## Novedades de la 0.15.0
+
+- Al abrir la app se consulta GitHub en segundo plano. Si hay una versión nueva, aparece un aviso y un signo rojo sobre **Ajustes**. Entrá en **Nueva versión encontrada** para instalar el NRO. Después, cerrá y volvé a abrir la app. Se guarda el ejecutable anterior en `xuperswitch.nro.bak`.
+- Al iniciar podés elegir un perfil local. **Principal** usa tus Favoritos, Recientes y progreso anteriores. Cada perfil tiene sus propios datos y ajustes.
+- En **Ajustes → Perfiles** podés crear, cambiar, editar o eliminar perfiles. **No volver a preguntar** abre el último perfil usado. Podés reactivar el selector en **Selector al iniciar**.
+- Al crear o editar un perfil, podés elegir un personaje de [AmiiboAPI](https://www.amiiboapi.org/), comparar sus figuras por juego o colección y ver una vista previa. El catálogo y la imagen elegida se guardan en `switch/xuperswitch/avatars/` y no requieren una clave. Los perfiles sin imagen muestran una inicial.
+- **X Buscar** abre un buscador con películas y series de las secciones recientes de XuperTV. Si el catálogo no identifica una sección de novedades para un tipo, muestra una selección del catálogo.
+- En Buscar, **X Nombre** edita el nombre y `ZR` alterna entre **Todos**, **Películas** y **Series** con la misma búsqueda. **R3 Más resultados** suma otra tanda de títulos cuando hay más páginas.
+- En **Ajustes → Pestañas visibles** podés mostrar u ocultar las pestañas del catálogo. **Ajustes** queda accesible para volver a mostrarlas.
+- En **TV en vivo**, `ZR` busca canales.
+- El catálogo muestra una tarjeta por edición de una serie. Las temporadas se agrupan según el país y los datos de la edición. Las fichas ambiguas se muestran bajo **Versión sin confirmar**.
+- En **Ajustes → Temporadas** podés verlas juntas o separadas. En modo agrupado, el selector abre con las temporadas ya cargadas. **Buscar más temporadas** amplía la lista bajo demanda.
+- En **Ajustes → Audio y subtítulos** el audio predeterminado puede ser portugués, español o inglés. Si falta el idioma elegido, se usa la pista predeterminada del video. Los subtítulos tienen su propio ajuste y pueden iniciarse desactivados.
+- Interfaz con categorias, logos y portadas PNG/JPEG/WebP en cache.
+- En `Ajustes` podes consultar el espacio ocupado por las portadas en la microSD y confirmar el borrado de esa cache.
+- `L3` guarda o quita canales, películas y ediciones de series en **Favoritos**.
+- Audio, subtitulos, fuentes/calidades y navegacion de episodios segun los
+  datos y formatos compatibles que entregue el servicio.
+- En **Recientes**, `A` continúa un episodio en curso y `ZR` abre su lista de episodios. Al reanudar un video por red, el reproductor comienza cerca del tiempo guardado, en un fotograma clave.
+
+El nuevo logo aparece en Homebrew Menu y en la pantalla de carga. Si el portal
+rechaza la conexión con `portal200001`, Ajustes sigue disponible.
+
+Consultá las [notas de la versión](NOTAS_0.15.0.md).
+
 ## Funciones
 
 - Carga automática del catálogo al iniciar.
@@ -162,9 +188,10 @@ con cualquier variante de `libmpv`; `BUILD.md` documenta las versiones utilizada
 ## Configuración local
 
 El perfil WireGuard de Proton se guarda como `switch/xuperswitch/proton.conf`
-en la microSD. El paquete de instalación del Release ya incluye
-`service.template.json` (para generar `service.json` en el primer inicio), la
-fuente y el almacén público de certificados.
+en la microSD. Para una instalación nueva, usá una configuración autorizada
+del servicio. Si disponés de una plantilla autorizada `service.template.json`,
+la app genera `service.json` al iniciar. El paquete público incluye la fuente
+y el almacén público de certificados.
 
 ## Pruebas locales
 

@@ -1,18 +1,20 @@
+import re
 from hashlib import sha256
+from shutil import copyfile
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 root = Path(__file__).resolve().parents[1]
 dist = root / 'dist'
 dist.mkdir(exist_ok=True)
-version = '0.14.3'
+version = re.search(r'^#define XUPER_VERSION "([0-9.]+)"$', (root / 'include/version.hpp').read_text(), re.M)[1]
 install_path = Path('switch/xuperswitch')
 runtime = root / 'packaging/runtime' / install_path
 assets = ('cacert.pem', 'catalog.m3u', 'font.ttf', 'test.mp4', 'tmdb-logo.png')
 protected_names = {
     'proton.conf', 'tmdb.token', 'service.json', 'service.template.json',
     'device_state.json', 'playback_state.json', 'library_state.json',
-    'subtitle_cache.srt',
+    'subtitle_cache.srt', 'profiles.json',
 }
 excluded_suffixes = {'.apk', '.dex', '.conf', '.token', '.log', '.tmp', '.bak', '.pyc'}
 third_party_licenses = {
@@ -24,12 +26,12 @@ root_files = (
     '.gitignore', 'Makefile', 'Makefile.host', 'LICENSE', 'LICENSE.nlohmann-json',
     'COPYRIGHT.mpv', 'README.md', 'BUILD.md', 'DEPENDENCIAS.md', 'INSTALAR.md',
     'CONTRIBUTING.md', 'CONTROLES.md', 'RANGER.md', 'ROADMAP.md', 'SECURITY.md',
-    'VALIDACION.md', 'NOTAS_0.14.2.md', 'service.example.json', 'icon.jpg',
+    'VALIDACION.md', 'NOTAS_0.14.2.md', 'NOTAS_0.15.0.md', 'service.example.json', 'icon.jpg',
 )
-source_dirs = ('.github', 'source', 'include', 'tests', 'licenses', 'third_party')
+source_dirs = ('.github', 'source', 'include', 'tests', 'licenses', 'third_party', 'img')
 
 nro = root / 'xuperswitch.nro'
-if nro.read_bytes()[16:20] != b'NRO0' or version.encode() not in (root / 'xuperswitch.nacp').read_bytes():
+if nro.read_bytes()[16:20] != b'NRO0' or (root / 'xuperswitch.nacp').read_bytes()[0x3060:0x3070].split(b'\0', 1)[0] != version.encode():
     raise SystemExit('Compila xuperswitch.nro y xuperswitch.nacp para esta versión.')
 
 switch_zip = dist / f'XuperTV_NX_{version}_Switch.zip'
@@ -43,6 +45,7 @@ def public_file(path):
         and path.name.lower() not in protected_names
         and path.suffix.lower() not in excluded_suffixes
         and not path.name.lower().startswith('.env')
+        and not (path.name.lower().startswith('profile-') and path.name.lower().endswith(('-playback_state.json', '-library_state.json')))
     )
 
 def write_public(archive, path):
@@ -80,8 +83,11 @@ for path in (switch_zip, source_zip):
         ):
             raise SystemExit(f'El ZIP {path.name} no pasó la verificación.')
 
+standalone = dist / nro.name
+copyfile(nro, standalone)
+
 (dist / 'SHA256SUMS.txt').write_text(
-    ''.join(f'{sha256(path.read_bytes()).hexdigest()}  {path.name}\n' for path in (switch_zip, source_zip)),
+    ''.join(f'{sha256(path.read_bytes()).hexdigest()}  {path.name}\n' for path in (switch_zip, source_zip, standalone)),
     encoding='ascii',
 )
 print('ZIP de Switch y fuentes verificados. Las configuraciones privadas se instalan por separado.')
