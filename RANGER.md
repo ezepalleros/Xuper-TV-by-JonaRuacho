@@ -15,5 +15,5 @@ no determina si el título se puede reproducir.
   respuestas, encabezados y errores de reproducción. El resultado final
   también depende de los formatos y respuestas que entregue el servicio.
 
-Consulta [INSTALAR.md](INSTALAR.md) para configurar el servicio y la VPN, y
+Consulta [README.md](README.md) para configurar el servicio y la VPN, y
 [VALIDACION.md](VALIDACION.md) para el alcance de las pruebas.

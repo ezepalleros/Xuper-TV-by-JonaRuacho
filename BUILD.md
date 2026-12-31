@@ -28,7 +28,7 @@ python3 packaging/build_release.py
 el ZIP de fuentes, el archivo independiente `xuperswitch.nro` y sus sumas SHA-256. El ZIP de Switch incluye una lista
 y un clip de prueba local, la fuente y el almacén público de certificados.
 Los archivos de configuración autorizada se agregan en la microSD del
-usuario siguiendo [INSTALAR.md](INSTALAR.md). Para distribuir un binario,
+usuario siguiendo la guía de instalación del [README](README.md). Para distribuir un binario,
 conserva las licencias y cumple las condiciones de las dependencias exactas
 de tu compilación. Consulta [DEPENDENCIAS.md](DEPENDENCIAS.md).
 

@@ -24,7 +24,7 @@ third_party_licenses = {
 }
 root_files = (
     '.gitignore', 'Makefile', 'Makefile.host', 'LICENSE', 'LICENSE.nlohmann-json',
-    'COPYRIGHT.mpv', 'README.md', 'BUILD.md', 'DEPENDENCIAS.md', 'INSTALAR.md',
+    'COPYRIGHT.mpv', 'README.md', 'BUILD.md', 'DEPENDENCIAS.md',
     'CONTRIBUTING.md', 'CONTROLES.md', 'RANGER.md', 'ROADMAP.md', 'SECURITY.md',
     'VALIDACION.md', 'NOTAS_0.14.2.md', 'NOTAS_0.15.0.md', 'service.example.json', 'icon.jpg',
 )
